@@ -1,0 +1,64 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved. Copyright 2022-2024 Advanced Micro Devices, Inc. All Rights Reserved.
+---------------------------------------------------------------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2024.2 (lin64) Build 5239630 Fri Nov 08 22:34:34 MST 2024
+| Date         : Thu Dec 31 18:39:19 2026
+| Host         : ubuntu-VMware-Virtual-Platform running 64-bit Ubuntu 24.04.5 LTS
+| Command      : report_utilization -hierarchical -file build/vivado_m8/utilization_hier.rpt
+| Design       : g7615_m4_dual_top
+| Device       : xc7a100tfgg676-1
+| Speed File   : -1
+| Design State : Physopt postRoute
+---------------------------------------------------------------------------------------------------------------------------------------------
+
+Utilization Design Information
+
+Table of Contents
+-----------------
+1. Utilization by Hierarchy
+
+1. Utilization by Hierarchy
+---------------------------
+
++-----------------------+------------------------+------------+------------+---------+------+-------+--------+--------+------------+
+|        Instance       |         Module         | Total LUTs | Logic LUTs | LUTRAMs | SRLs |  FFs  | RAMB36 | RAMB18 | DSP Blocks |
++-----------------------+------------------------+------------+------------+---------+------+-------+--------+--------+------------+
+| g7615_m4_dual_top     |                  (top) |      31566 |      30934 |     630 |    2 | 27275 |     26 |     51 |         82 |
+|   (g7615_m4_dual_top) |                  (top) |          1 |          1 |       0 |    0 |     9 |      0 |      0 |          0 |
+|   u_aead              |            aead_engine |      21755 |      21665 |      90 |    0 | 14123 |      0 |     48 |         82 |
+|     (u_aead)          |            aead_engine |          3 |          3 |       0 |    0 |   435 |      0 |      0 |          0 |
+|     u_cc              | chacha20_poly1305_core |      11665 |      11665 |       0 |    0 |  7957 |      0 |      0 |         82 |
+|       (u_cc)          | chacha20_poly1305_core |        451 |        451 |       0 |    0 |  1861 |      0 |      0 |          0 |
+|       u_cc            |         chacha20_lanes |       7694 |       7694 |       0 |    0 |  3207 |      0 |      0 |          0 |
+|       u_poly          |          poly1305_core |       3520 |       3520 |       0 |    0 |  2889 |      0 |      0 |         82 |
+|     u_gcm             |           aes_gcm_core |      10088 |       9998 |      90 |    0 |  5731 |      0 |     48 |          0 |
+|       (u_gcm)         |           aes_gcm_core |        527 |        441 |      86 |    0 |  1409 |      0 |     45 |          0 |
+|       u_aes           |               aes_core |       7218 |       7214 |       4 |    0 |  3806 |      0 |      3 |          0 |
+|         (u_aes)       |               aes_core |       1654 |       1650 |       4 |    0 |   986 |      0 |      3 |          0 |
+|         u_keyexp      |             aes_keyexp |       5564 |       5564 |       0 |    0 |  2820 |      0 |      0 |          0 |
+|           (u_keyexp)  |             aes_keyexp |       5564 |       5564 |       0 |    0 |  2820 |      0 |      0 |          0 |
+|           u_sb0       |               aes_sbox |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|           u_sb1       |             aes_sbox_0 |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|           u_sb2       |             aes_sbox_1 |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|           u_sb3       |             aes_sbox_2 |          0 |          0 |       0 |    0 |     0 |      0 |      0 |          0 |
+|       u_ghash         |             ghash_core |       2344 |       2344 |       0 |    0 |   516 |      0 |      0 |          0 |
+|   u_arb               |      aead_arbiter_3way |        558 |        558 |       0 |    0 |   947 |      0 |      0 |          0 |
+|   u_cdc               |          m2_crypto_cdc |        398 |        398 |       0 |    0 |  2105 |      0 |      0 |          0 |
+|   u_frame_eng         |        m4_frame_engine |        858 |        734 |     124 |    0 |  1109 |      4 |      1 |          0 |
+|   u_key_table         |              key_table |          4 |          4 |       0 |    0 |     0 |      4 |      0 |          0 |
+|   u_ma_eng            |          mode_a_engine |       3800 |       3460 |     340 |    0 |  3947 |      0 |      0 |          0 |
+|   u_ma_ring           |        mode_b_cdc_ring |         39 |         23 |      16 |    0 |    44 |      4 |      0 |          0 |
+|   u_mac               |           eth_mac_2500 |        369 |        369 |       0 |    0 |   260 |      0 |      0 |          0 |
+|   u_mb_eng            |          mode_b_engine |       1849 |       1805 |      44 |    0 |  1822 |      0 |      0 |          0 |
+|   u_mb_ring           |    mode_b_reorder_ring |        730 |        712 |      16 |    2 |   273 |     14 |      2 |          0 |
+|   u_peer_cdc          |           peer_cfg_cdc |        635 |        635 |       0 |    0 |   228 |      0 |      0 |          0 |
+|   u_phy               |      gtp_2500basex_phy |        184 |        184 |       0 |    0 |   200 |      0 |      0 |          0 |
+|     (u_phy)           |      gtp_2500basex_phy |          2 |          2 |       0 |    0 |    14 |      0 |      0 |          0 |
+|     u_idle            |     pcs_2500basex_idle |          5 |          5 |       0 |    0 |    39 |      0 |      0 |          0 |
+|     u_phase           |             gtp_octets |         55 |         55 |       0 |    0 |    30 |      0 |      0 |          0 |
+|     u_rx_guard        |           gtp_rx_guard |         77 |         77 |       0 |    0 |    50 |      0 |      0 |          0 |
+|     u_startup         |            gtp_startup |         45 |         45 |       0 |    0 |    67 |      0 |      0 |          0 |
+|   u_regs              |           m4_ctrl_regs |        390 |        390 |       0 |    0 |  2208 |      0 |      0 |          0 |
++-----------------------+------------------------+------------+------------+---------+------+-------+--------+--------+------------+
+* Note: The sum of lower-level cells may be larger than their parent cells total, due to cross-hierarchy LUT combining
+
+

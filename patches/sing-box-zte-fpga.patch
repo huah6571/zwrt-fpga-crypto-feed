@@ -1,0 +1,6208 @@
+From fc88af1247f7d0df784c49e6fcd2bba298fb5af1 Mon Sep 17 00:00:00 2001
+From: huah6571 <24620648+huah6571@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:39:40 +0800
+Subject: [PATCH] zxsec: add ZX279132 Artix-7 FPGA 125MHz Mode B zero-copy
+ async AEAD offload
+
+Add full hardware AEAD offload support (AES-128-GCM, AES-256-GCM, and
+ChaCha20-Poly1305) for the onboard Xilinx Artix-7 XC7A100T FPGA on ZTE
+ZX279132 (G7615 V1) via /dev/zte-fpga-crypto 1 MiB zero-copy mmap Arena:
+
+- Zero-copy sing ReadWaiter fastpath, 16-slot TX / 30-frame RX sliding-window
+  async pipeline, small-packet micro-batch coalescer, and race-free teardown.
+- Dual-engine AUTO striping across BTTL SEC + Artix-7 FPGA (>1,000 Mbps pure
+  FPGA and 1,210-1,860 Mbps dual-engine throughput on G7615 V1).
+
+Signed-off-by: huah6571 <24620648+huah6571@users.noreply.github.com>
+---
+ common/zxsec/aead.go                          |  169 ++-
+ common/zxsec/ss_fastpath.go                   |   83 +-
+ common/zxsec/state.go                         |   32 +-
+ common/zxsec/tls_direct.go                    |  138 +-
+ common/zxsec/zxsec_fpga_test.go               |  300 +++++
+ .../go-zx279133-sec/fpga_arena_batch.go       |  746 ++++++++++
+ .../go-zx279133-sec/fpga_arena_linux.go       |  411 ++++++
+ .../go-zx279133-sec/fpga_arena_other.go       |   37 +
+ third_party/go-zx279133-sec/fpga_chacha_sw.go |  256 ++++
+ third_party/go-zx279133-sec/fpga_engine.go    | 1195 +++++++++++++++++
+ third_party/go-zx279133-sec/fpga_ss_async.go  |  719 ++++++++++
+ third_party/go-zx279133-sec/fpga_test.go      |  579 ++++++++
+ .../go-zx279133-sec/fpga_transport_linux.go   |  274 ++++
+ .../go-zx279133-sec/fpga_transport_other.go   |    8 +
+ third_party/go-zx279133-sec/fpga_wire.go      |  309 +++++
+ third_party/go-zx279133-sec/hooks.go          |    9 +
+ .../go-zx279133-sec/npu_tun_v2_test.go        |   14 +-
+ third_party/go-zx279133-sec/ss_arena.go       |  151 +++
+ third_party/go-zx279133-sec/ss_arena_linux.go |  215 +++
+ third_party/go-zx279133-sec/ss_arena_other.go |   13 +
+ third_party/go-zx279133-sec/stats.go          |    1 +
+ 21 files changed, 5614 insertions(+), 45 deletions(-)
+ create mode 100644 common/zxsec/zxsec_fpga_test.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_arena_batch.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_arena_linux.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_arena_other.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_chacha_sw.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_engine.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_ss_async.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_test.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_transport_linux.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_transport_other.go
+ create mode 100644 third_party/go-zx279133-sec/fpga_wire.go
+
+diff --git a/common/zxsec/aead.go b/common/zxsec/aead.go
+index 13b4e62..c6523d0 100644
+--- a/common/zxsec/aead.go
++++ b/common/zxsec/aead.go
+@@ -25,6 +25,8 @@ import (
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+ 
++	"golang.org/x/crypto/chacha20poly1305"
++
+ 	"zte/zx279133sec"
+ )
+ 
+@@ -38,12 +40,14 @@ type zxsecTelemetry struct {
+ 	AllocAESCTR     uint64 `json:"alloc_aes_ctr"`
+ 	AllocAESCBC     uint64 `json:"alloc_aes_cbc"`
+ 	AllocHMAC       uint64 `json:"alloc_hmac"`
++	AllocChaCha20   uint64 `json:"alloc_chacha20"`
+ }
+ 
+ type zxsecTLSTelemetry struct {
+ 	UpgradeAttempts         uint64            `json:"upgrade_attempts"`
+ 	UpgradeOKGCM            uint64            `json:"upgrade_ok_gcm"`
+ 	UpgradeOKCBC            uint64            `json:"upgrade_ok_cbc"`
++	UpgradeOKChaCha20       uint64            `json:"upgrade_ok_chacha20"`
+ 	KTLSTXUpgraded          uint64            `json:"ktls_tx_upgraded"`
+ 	KTLSRXUpgraded          uint64            `json:"ktls_rx_upgraded"`
+ 	KTLSFallbackPD1         uint64            `json:"ktls_fallback_pd1"`
+@@ -85,7 +89,8 @@ type zxsecFullTelemetry struct {
+ 	TLS                  zxsecTLSTelemetry             `json:"tls"`
+ 	DirectOffload        DirectOffloadTelemetry        `json:"direct_offload"`
+ 	Dataplane            zx279133sec.TelemetrySnapshot `json:"dataplane"`
+-	Memory               zxsecMemoryTelemetry          `json:"memory"`
++	Memory               zxsecMemoryTelemetry            `json:"memory"`
++	FPGA                 zx279133sec.FPGATelemetrySnapshot `json:"fpga"`
+ }
+ 
+ var (
+@@ -98,10 +103,12 @@ var (
+ 	zxsecAllocAESCTR     atomic.Uint64
+ 	zxsecAllocAESCBC     atomic.Uint64
+ 	zxsecAllocHMAC       atomic.Uint64
++	zxsecAllocChaCha20   atomic.Uint64
+ 
+ 	zxsecTLSUpgradeAttempts         atomic.Uint64
+ 	zxsecTLSUpgradeOKGCM            atomic.Uint64
+ 	zxsecTLSUpgradeOKCBC            atomic.Uint64
++	zxsecTLSUpgradeOKChaCha20       atomic.Uint64
+ 	zxsecTLSKTLSTXUpgraded          atomic.Uint64
+ 	zxsecTLSKTLSRXUpgraded          atomic.Uint64
+ 	zxsecTLSKTLSFallbackPD1         atomic.Uint64
+@@ -187,6 +194,7 @@ func currentZXSecStats() zxsecTelemetry {
+ 		AllocAESCTR:     zxsecAllocAESCTR.Load(),
+ 		AllocAESCBC:     zxsecAllocAESCBC.Load(),
+ 		AllocHMAC:       zxsecAllocHMAC.Load(),
++		AllocChaCha20:   zxsecAllocChaCha20.Load(),
+ 	}
+ }
+ 
+@@ -195,6 +203,7 @@ func currentZXSecTLSStats() zxsecTLSTelemetry {
+ 		UpgradeAttempts:         zxsecTLSUpgradeAttempts.Load(),
+ 		UpgradeOKGCM:            zxsecTLSUpgradeOKGCM.Load(),
+ 		UpgradeOKCBC:            zxsecTLSUpgradeOKCBC.Load(),
++		UpgradeOKChaCha20:       zxsecTLSUpgradeOKChaCha20.Load(),
+ 		KTLSTXUpgraded:          zxsecTLSKTLSTXUpgraded.Load(),
+ 		KTLSRXUpgraded:          zxsecTLSKTLSRXUpgraded.Load(),
+ 		KTLSFallbackPD1:         zxsecTLSKTLSFallbackPD1.Load(),
+@@ -232,10 +241,12 @@ func resetZXSecCounters() {
+ 	zxsecAllocAESCTR.Store(0)
+ 	zxsecAllocAESCBC.Store(0)
+ 	zxsecAllocHMAC.Store(0)
++	zxsecAllocChaCha20.Store(0)
+ 
+ 	zxsecTLSUpgradeAttempts.Store(0)
+ 	zxsecTLSUpgradeOKGCM.Store(0)
+ 	zxsecTLSUpgradeOKCBC.Store(0)
++	zxsecTLSUpgradeOKChaCha20.Store(0)
+ 	zxsecTLSKTLSTXUpgraded.Store(0)
+ 	zxsecTLSKTLSRXUpgraded.Store(0)
+ 	zxsecTLSKTLSFallbackPD1.Store(0)
+@@ -268,7 +279,8 @@ func resetZXSecStats() {
+ func buildZXSecFullTelemetry() any {
+ 	backend := zxsecGetBackend()
+ 	disabledEnv := zx279133sec.DisabledByEnv()
+-	enabled := !disabledEnv && !zxsecDisabled.Load() && backend != nil
++	fpgaSnap := zx279133sec.SnapshotFPGATelemetry()
++	enabled := (!disabledEnv && !zxsecDisabled.Load() && backend != nil) || fpgaSnap.Available
+ 
+ 	snap := zxsecFullTelemetry{
+ 		Enabled:              enabled,
+@@ -280,6 +292,7 @@ func buildZXSecFullTelemetry() any {
+ 		DirectOffload:        currentZXSecDirectOffloadStats(),
+ 		Dataplane:            zx279133sec.SnapshotTelemetry(),
+ 		Memory:               currentZXSecMemoryStats(),
++		FPGA:                 fpgaSnap,
+ 	}
+ 	if backend != nil {
+ 		info := backend.Info()
+@@ -353,27 +366,81 @@ func isZXSecBusyErr(err error) bool {
+ 	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EBUSY)
+ }
+ 
++func wrapTrackedHWAEAD(rawAEAD cipher.AEAD, alg uint32, isChaCha bool) *trackedZXSecAEAD {
++	t := &trackedZXSecAEAD{
++		AEAD: rawAEAD,
++		alg:  alg,
++	}
++	zxsecActiveSessions.Add(1)
++	zxsecTotalAllocated.Add(1)
++	if isChaCha {
++		zxsecAllocChaCha20.Add(1)
++	} else {
++		zxsecAllocAESGCM.Add(1)
++	}
++	runtime.SetFinalizer(t, (*trackedZXSecAEAD).finalize)
++	return t
++}
++
++func allocTrackedZXSecChaCha20(key []byte) (cipher.AEAD, bool, error) {
++	soft, err := chacha20poly1305.New(key)
++	if err != nil {
++		return nil, false, err
++	}
++	if !zxsecAnyHardwareActive() || !zx279133sec.FPGAChaCha20Available() {
++		return soft, false, nil
++	}
++	rawFPGA, gotFPGA, fErr := zx279133sec.NewFPGAChaCha20Poly1305(key, soft)
++	if fErr != nil || !gotFPGA || rawFPGA == nil {
++		return soft, false, nil
++	}
++	return wrapTrackedHWAEAD(rawFPGA, 0xff02, true), true, nil
++}
++
++func newTrackedZXSecChaCha20(key []byte) (cipher.AEAD, error) {
++	a, _, err := allocTrackedZXSecChaCha20(key)
++	return a, err
++}
++
++var zxsecAESStripeSeq atomic.Uint64
++
+ func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error) {
+ 	alg, err := zxsecAlgForKey(key)
+ 	if err != nil {
+ 		return nil, false, err
+ 	}
+-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() {
++	if !zxsecAnyHardwareActive() {
+ 		sw, swErr := newSoftwareAESGCM(key)
+ 		return sw, false, swErr
+ 	}
+ 
++	canFPGA := (len(key) == 16 || len(key) == 32) && zx279133sec.FPGAAvailable()
+ 	backend := zxsecGetBackend()
+-	if backend == nil {
+-		sw, swErr := newSoftwareAESGCM(key)
+-		return sw, false, swErr
++	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() {
++		backend = nil
+ 	}
+ 
+-	rawAEAD, gotHW, hwErr := backend.NewAESGCM(alg, key)
+-	if hwErr != nil || !gotHW || rawAEAD == nil {
++	stripeFPGA := canFPGA && (zx279133sec.PreferFPGAForAES() ||
++		(backend != nil && ((zxsecAESStripeSeq.Add(1)-1)&2) != 0))
++	if stripeFPGA {
++		if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
++			return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
++		}
++	}
++
++	if backend != nil {
++		rawAEAD, gotHW, hwErr := backend.NewAESGCM(alg, key)
++		if hwErr == nil && gotHW && rawAEAD != nil {
++			return wrapTrackedHWAEAD(rawAEAD, alg, false), true, nil
++		}
+ 		if isZXSecBusyErr(hwErr) {
+ 			zxsecENOSPCFallbacks.Add(1)
+ 		}
++		if canFPGA {
++			if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
++				return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
++			}
++		}
+ 		if rawAEAD != nil {
+ 			return rawAEAD, false, nil
+ 		}
+@@ -381,15 +448,13 @@ func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error
+ 		return sw, false, swErr
+ 	}
+ 
+-	t := &trackedZXSecAEAD{
+-		AEAD: rawAEAD,
+-		alg:  alg,
++	if canFPGA {
++		if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
++			return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
++		}
+ 	}
+-	zxsecActiveSessions.Add(1)
+-	zxsecTotalAllocated.Add(1)
+-	zxsecAllocAESGCM.Add(1)
+-	runtime.SetFinalizer(t, (*trackedZXSecAEAD).finalize)
+-	return t, true, nil
++	sw, swErr := newSoftwareAESGCM(key)
++	return sw, false, swErr
+ }
+ 
+ func newTrackedZXSecAESGCM(key []byte) (cipher.AEAD, error) {
+@@ -572,6 +637,13 @@ func (t *trackedZXSecAEAD) finalize() {
+ 	_ = t.Close()
+ }
+ 
++func (t *trackedZXSecAEAD) UnwrapAEAD() cipher.AEAD {
++	if t == nil {
++		return nil
++	}
++	return t.AEAD
++}
++
+ func (t *trackedZXSecAEAD) Close() error {
+ 	if t == nil || !t.closed.CompareAndSwap(false, true) {
+ 		return nil
+@@ -683,6 +755,30 @@ func (tr *zxsecConnAEADTracker) newAEAD(key []byte) (cipher.AEAD, error) {
+ 	return aead, nil
+ }
+ 
++func (tr *zxsecConnAEADTracker) newChaCha20AEAD(key []byte) (cipher.AEAD, error) {
++	tr.mu.Lock()
++	if tr.closed {
++		tr.mu.Unlock()
++		return chacha20poly1305.New(key)
++	}
++	tr.mu.Unlock()
++
++	aead, isHW, err := allocTrackedZXSecChaCha20(key)
++	if err != nil || !isHW {
++		return aead, err
++	}
++
++	tr.mu.Lock()
++	if tr.closed {
++		tr.mu.Unlock()
++		zx279133sec.CloseAEAD(aead)
++		return chacha20poly1305.New(key)
++	}
++	tr.aeads = append(tr.aeads, aead)
++	tr.mu.Unlock()
++	return aead, nil
++}
++
+ func (tr *zxsecConnAEADTracker) closeAll() {
+ 	if tr == nil {
+ 		return
+@@ -782,25 +878,35 @@ type zxsecSSMethod struct {
+ 	shadowsocks.Method
+ 	elemType        reflect.Type
+ 	ctorFieldOffset uintptr
++	isChaCha        bool
+ }
+ 
+ var ssCtorType = reflect.TypeOf((ssAEADConstructorFunc)(nil))
+ 
+-func isSupportedSSHardwareCipher(cipherName string) bool {
++func classifySSHardwareCipher(cipherName string) (supported bool, isChaCha bool) {
+ 	switch strings.ToLower(strings.TrimSpace(cipherName)) {
+ 	case "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+ 		"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm":
+-		return true
++		return true, false
++	case "chacha20-ietf-poly1305", "chacha20-poly1305",
++		"2022-blake3-chacha20-poly1305":
++		return zx279133sec.FPGAChaCha20Available(), true
+ 	default:
+-		return false
++		return false, false
+ 	}
+ }
+ 
++func isSupportedSSHardwareCipher(cipherName string) bool {
++	ok, _ := classifySSHardwareCipher(cipherName)
++	return ok
++}
++
+ func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback any) any {
+-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
++	if !zxsecAnyHardwareActive() {
+ 		return fallback
+ 	}
+-	if !isSupportedSSHardwareCipher(cipherName) {
++	okCipher, isChaCha := classifySSHardwareCipher(cipherName)
++	if !okCipher {
+ 		return fallback
+ 	}
+ 	baseMethod, ok := fallback.(shadowsocks.Method)
+@@ -822,6 +928,7 @@ func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback
+ 		Method:          baseMethod,
+ 		elemType:        elemType,
+ 		ctorFieldOffset: ctorField.Offset,
++		isChaCha:        isChaCha,
+ 	}
+ }
+ 
+@@ -830,7 +937,11 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
+ 	clonedPtr := reflect.New(m.elemType)
+ 	clonedPtr.Elem().Set(origVal)
+ 	ctorPtr := (*ssAEADConstructorFunc)(unsafe.Add(clonedPtr.UnsafePointer(), m.ctorFieldOffset))
+-	*ctorPtr = tr.newAEAD
++	if m.isChaCha {
++		*ctorPtr = tr.newChaCha20AEAD
++	} else {
++		*ctorPtr = tr.newAEAD
++	}
+ 	if out, ok := clonedPtr.Interface().(shadowsocks.Method); ok {
+ 		return out
+ 	}
+@@ -838,7 +949,7 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
+ }
+ 
+ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
+-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
++	if !zxsecAnyHardwareActive() {
+ 		return m.Method.DialConn(conn, destination)
+ 	}
+ 	tr := &zxsecConnAEADTracker{}
+@@ -852,7 +963,7 @@ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Co
+ }
+ 
+ func (m *zxsecSSMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
+-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
++	if !zxsecAnyHardwareActive() {
+ 		return m.Method.DialEarlyConn(conn, destination)
+ 	}
+ 	tr := &zxsecConnAEADTracker{}
+@@ -868,7 +979,7 @@ func (m *zxsecSSMethod) DialPacketConn(conn net.Conn) N.NetPacketConn {
+ // WrapVMessConn lazily upgrades software AES-128-GCM ciphers inside sing-vmess TCP
+ // stream readers/writers after handshake and releases SEC sessions on Close().
+ func WrapVMessConn(conn N.ExtendedConn) N.ExtendedConn {
+-	if conn == nil || zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
++	if conn == nil || !zxsecAnyHardwareActive() {
+ 		return conn
+ 	}
+ 	return &zxsecVMessConn{
+@@ -1031,6 +1142,14 @@ func upgradeNestedAEADCiphers(cur any, tr *zxsecConnAEADTracker, depth int) {
+ 							if err == nil && hwAEAD != nil {
+ 								*aeadPtr = hwAEAD
+ 							}
++						} else if zx279133sec.FPGAChaCha20Available() {
++							if ckey := extractVerifiedChaCha20Key(orig); len(ckey) == 32 {
++								hwAEAD, err := tr.newChaCha20AEAD(ckey)
++								clear(ckey)
++								if err == nil && hwAEAD != nil {
++									*aeadPtr = hwAEAD
++								}
++							}
+ 						}
+ 					}
+ 				}
+diff --git a/common/zxsec/ss_fastpath.go b/common/zxsec/ss_fastpath.go
+index 28e89d9..50c4e78 100644
+--- a/common/zxsec/ss_fastpath.go
++++ b/common/zxsec/ss_fastpath.go
+@@ -36,12 +36,16 @@ type zxsecSSFastConn struct {
+ 	rxMu     sync.Mutex
+ 	rxReady  bool
+ 	rxFailed bool
+-	rxArena  *zx279133sec.SSArenaReader
+-	rxNonce  []byte
+-	rxSrc    io.Reader
+-	rxSrcRaw syscall.RawConn
++	rxArena    *zx279133sec.SSArenaReader
++	rxNonce    []byte
++	rxSrc      io.Reader
++	rxSrcRaw   syscall.RawConn
++	rxWaitOpts N.ReadWaitOptions
++	rxHoldErr  error
+ }
+ 
++var _ N.ReadWaiter = (*zxsecSSFastConn)(nil)
++
+ func newZXSecSSFastConn(ssConn net.Conn, tr *zxsecConnAEADTracker) net.Conn {
+ 	base := &zxsecTrackedConn{
+ 		ExtendedConn: bufio.NewExtendedConn(ssConn),
+@@ -303,3 +307,74 @@ func (c *zxsecSSFastConn) ReadBuffer(buffer *buf.Buffer) error {
+ 	}
+ 	return err
+ }
++
++func (c *zxsecSSFastConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
++	c.rxMu.Lock()
++	c.rxWaitOpts = options
++	c.rxMu.Unlock()
++	return false
++}
++
++func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
++	c.rxMu.Lock()
++	defer c.rxMu.Unlock()
++
++	if c.rxArena != nil {
++		c.rxArena.ReleaseHeldOutSlot()
++	}
++	if c.rxHoldErr != nil {
++		err := c.rxHoldErr
++		c.rxHoldErr = nil
++		return nil, err
++	}
++	if !c.rxReady && !c.tryBindRXLocked() {
++		b := c.rxWaitOpts.NewBuffer()
++		if err := c.ExtendedConn.ReadBuffer(b); err != nil {
++			b.Release()
++			return nil, err
++		}
++		c.rxWaitOpts.PostReturn(b)
++		c.tryBindRXLocked()
++		return b, nil
++	}
++	plainSlice, zc, err := c.rxArena.ReadDirectSlice(c.rxNonce, c.rxSrc, c.rxSrcRaw)
++	if len(plainSlice) == 0 {
++		if zc {
++			c.rxArena.ReleaseHeldOutSlot()
++		}
++		if err == nil {
++			err = io.EOF
++		}
++		return nil, err
++	}
++	if err != nil {
++		c.rxHoldErr = err
++	}
++	if zc && !c.rxWaitOpts.NeedHeadroom() {
++		return buf.As(plainSlice), nil
++	}
++	b := buf.NewSize(c.rxWaitOpts.FrontHeadroom + len(plainSlice) + c.rxWaitOpts.RearHeadroom)
++	if c.rxWaitOpts.FrontHeadroom > 0 {
++		b.Resize(c.rxWaitOpts.FrontHeadroom, 0)
++	}
++	_, _ = b.Write(plainSlice)
++	if zc {
++		c.rxArena.ReleaseHeldOutSlot()
++	}
++	c.rxWaitOpts.PostReturn(b)
++	return b, nil
++}
++
++func (c *zxsecSSFastConn) Close() error {
++	if c.raw != nil {
++		_ = c.raw.Close()
++	}
++	c.txMu.Lock()
++	c.txMu.Unlock()
++	c.rxMu.Lock()
++	if c.rxArena != nil {
++		c.rxArena.Close()
++	}
++	c.rxMu.Unlock()
++	return c.zxsecTrackedConn.Close()
++}
+diff --git a/common/zxsec/state.go b/common/zxsec/state.go
+index 822fab7..96c2068 100644
+--- a/common/zxsec/state.go
++++ b/common/zxsec/state.go
+@@ -36,6 +36,13 @@ func zxsecSetBackend(b zxsecBackend) {
+ 	zxsecMu.Unlock()
+ }
+ 
++func zxsecAnyHardwareActive() bool {
++	if (zx279133sec.DisabledByEnv() || zxsecDisabled.Load()) && !zx279133sec.FPGAOffloadEnabled() {
++		return false
++	}
++	return zxsecGetBackend() != nil || zx279133sec.FPGAAvailable()
++}
++
+ func zxsecGetBackend() zxsecBackend {
+ 	zxsecMu.RLock()
+ 	b := zxsecActiveBE
+@@ -48,6 +55,7 @@ func clearZXSecHooks() {
+ 	zx279133sec.ReleaseTLSSessionHook = nil
+ 	zx279133sec.WrapSSMethodHook = nil
+ 	zx279133sec.NewAESGCMHook = nil
++	zx279133sec.NewChaCha20Poly1305Hook = nil
+ 	zx279133sec.NewAESCCMHook = nil
+ 	zx279133sec.NewAESCTRHook = nil
+ 	zx279133sec.NewAESCBCHook = nil
+@@ -60,7 +68,7 @@ func initZXSecWithOpener(openFn func() (zxsecBackend, error)) {
+ 	zx279133sec.TelemetrySnapshotHook = buildZXSecFullTelemetry
+ 	zx279133sec.ResetTelemetryHook = resetZXSecCounters
+ 
+-	if zx279133sec.DisabledByEnv() {
++	if zx279133sec.DisabledByEnv() && !zx279133sec.FPGAOffloadEnabled() {
+ 		zxsecDisabled.Store(true)
+ 		zxsecSetBackend(nil)
+ 		zx279133sec.OnApplyConfigHook = nil
+@@ -80,12 +88,20 @@ func initZXSecWithOpener(openFn func() (zxsecBackend, error)) {
+ 		return
+ 	}
+ 
+-	backend, err := openFn()
+-	if err != nil || backend == nil {
++	var backend zxsecBackend
++	var err error
++	if !zx279133sec.DisabledByEnv() {
++		backend, err = openFn()
++		if err != nil {
++			backend = nil
++		}
++	}
++	fpgaOK := zx279133sec.FPGAAvailable()
++	if backend == nil && !fpgaOK {
+ 		zxsecSetBackend(nil)
+ 		clearZXSecHooks()
+ 		setZXSecTLS13AESPreferred(false)
+-		log.Debug(fmt.Sprintf("[ZXSEC] %s unavailable (%v), falling back to software crypto", zx279133sec.DevPath, err))
++		log.Debug(fmt.Sprintf("[ZXSEC] %s & fpga0 unavailable (%v), falling back to software crypto", zx279133sec.DevPath, err))
+ 		return
+ 	}
+ 
+@@ -94,12 +110,20 @@ func initZXSecWithOpener(openFn func() (zxsecBackend, error)) {
+ 	zx279133sec.ReleaseTLSSessionHook = releaseZXSecTLSSession
+ 	zx279133sec.WrapSSMethodHook = wrapZXSecSSMethod
+ 	zx279133sec.NewAESGCMHook = newTrackedZXSecAESGCM
++	zx279133sec.NewChaCha20Poly1305Hook = newTrackedZXSecChaCha20
+ 	zx279133sec.NewAESCCMHook = newTrackedZXSecAESCCM
+ 	zx279133sec.NewAESCTRHook = newTrackedZXSecAESCTR
+ 	zx279133sec.NewAESCBCHook = newTrackedZXSecAESCBC
+ 	zx279133sec.NewHMACSHA256Hook = newTrackedZXSecHMACSHA256
+ 	zx279133sec.HardwareAESPreferredHook = zxsecHardwareAESPreferred
+ 
++	if backend == nil {
++		setZXSecTLS13AESPreferred(true)
++		fpgaSnap := zx279133sec.SnapshotFPGATelemetry()
++		log.Info(fmt.Sprintf("[ZXSEC] Artix-7 FPGA Mode B active (SEC offline): iface=%s policy=%s magic=%s max_slots=%d",
++			fpgaSnap.Iface, fpgaSnap.Policy, fpgaSnap.MagicVerHex, fpgaSnap.MaxSlots))
++		return
++	}
+ 	info := backend.Info()
+ 	preferAES := (info.AlgMask & ((uint64(1) << zx279133sec.AlgAES128GCM) | (uint64(1) << zx279133sec.AlgAES256GCM))) != 0
+ 	setZXSecTLS13AESPreferred(preferAES)
+diff --git a/common/zxsec/tls_direct.go b/common/zxsec/tls_direct.go
+index d94162b..81398d5 100644
+--- a/common/zxsec/tls_direct.go
++++ b/common/zxsec/tls_direct.go
+@@ -19,6 +19,7 @@ import (
+ 	"unsafe"
+ 
+ 	vless "github.com/sagernet/sing-vmess/vless"
++	"golang.org/x/crypto/chacha20poly1305"
+ 	"golang.org/x/crypto/hkdf"
+ 
+ 	"zte/zx279133sec"
+@@ -27,7 +28,7 @@ import (
+ const (
+ 	tlsVersion13            uint16 = 0x0304
+ 	tlsSuiteAES128GCMSHA256 uint16 = 0x1301
+-	tlsSuiteAES256GCMSHA384 uint16 = 0x1302
++	tlsSuiteAES256GCMSHA384        uint16 = 0x1302
+ )
+ 
+ type tlsHalfOffsets struct {
+@@ -124,7 +125,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeIn() {
+ 	if cur == nil || sameInterface(cur, w.installedInCipher) {
+ 		return
+ 	}
+-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
++	if !zxsecAnyHardwareActive() {
+ 		w.installedInCipher = cur
+ 		return
+ 	}
+@@ -170,7 +171,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeOut() {
+ 	if cur == nil || sameInterface(cur, w.installedOutCipher) {
+ 		return
+ 	}
+-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
++	if !zxsecAnyHardwareActive() {
+ 		w.installedOutCipher = cur
+ 		return
+ 	}
+@@ -428,7 +429,7 @@ func upgradeZXSecTLSConn(conn net.Conn) net.Conn {
+ 	upgradeRX := !isKTLS || !ktlsRX
+ 
+ 	zxsecTLSUpgradeAttempts.Add(1)
+-	if zx279133sec.DisabledByEnv() || zxsecDisabled.Load() || zxsecGetBackend() == nil {
++	if !zxsecAnyHardwareActive() {
+ 		zxsecTLSSkipDisabled.Add(1)
+ 		return conn
+ 	}
+@@ -546,6 +547,8 @@ func upgradeZXSecTLSConn(conn net.Conn) net.Conn {
+ 	}
+ 	if kindOut == halfUpgradeCBC || kindIn == halfUpgradeCBC {
+ 		zxsecTLSUpgradeOKCBC.Add(1)
++	} else if kindOut == halfUpgradeChaCha20 || kindIn == halfUpgradeChaCha20 {
++		zxsecTLSUpgradeOKChaCha20.Add(1)
+ 	} else {
+ 		zxsecTLSUpgradeOKGCM.Add(1)
+ 	}
+@@ -572,6 +575,7 @@ const (
+ 	halfUpgradeNone halfUpgradeKind = iota
+ 	halfUpgradeGCM
+ 	halfUpgradeCBC
++	halfUpgradeChaCha20
+ )
+ 
+ type halfUpgradeStatus uint8
+@@ -584,12 +588,21 @@ const (
+ 	halfStatusENOSPC
+ )
+ 
++func isChaCha20TLSSuite(suite uint16) bool {
++	switch suite {
++	case 0x1303, 0xcca8, 0xcca9:
++		return true
++	default:
++		return false
++	}
++}
++
+ func isKnownNonHWTLSSuite(suite uint16) bool {
++	if isChaCha20TLSSuite(suite) {
++		return !zx279133sec.FPGAChaCha20Available()
++	}
+ 	switch suite {
+-	case 0x1303, // TLS_CHACHA20_POLY1305_SHA256
+-		0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+-		0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+-		0x000a, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
++	case 0x000a, // TLS_RSA_WITH_3DES_EDE_CBC_SHA
+ 		0xc012, // TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
+ 		0x0005, // TLS_RSA_WITH_RC4_128_SHA
+ 		0xc007, // TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
+@@ -624,6 +637,25 @@ func buildUpgradedHalfCipher(hcCipher any, vers uint16, suite uint16, trafficSec
+ 			return nil, nil, halfUpgradeNone, halfStatusAlreadyUpgraded
+ 		}
+ 
++		if isChaCha20TLSSuite(suite) {
++			key := deriveOrExtractTLSChaCha20Key(origAEAD, vers, suite, trafficSecret)
++			if len(key) == 0 {
++				return nil, nil, halfUpgradeNone, halfStatusKeyExtractFailed
++			}
++			hwAEAD, isHW, err := allocTrackedZXSecChaCha20(key)
++			clear(key)
++			if err != nil || !isHW || hwAEAD == nil {
++				if hwAEAD != nil {
++					zx279133sec.CloseAEAD(hwAEAD)
++				}
++				return nil, nil, halfUpgradeNone, halfStatusENOSPC
++			}
++			cloned := reflect.New(elemType)
++			cloned.Elem().Set(elem)
++			*(*cipher.AEAD)(unsafe.Add(cloned.UnsafePointer(), aeadField.Offset)) = hwAEAD
++			return cloned.Interface(), hwAEAD, halfUpgradeChaCha20, halfStatusOK
++		}
++
+ 		key := deriveOrExtractTLSGCMKey(origAEAD, vers, suite, trafficSecret)
+ 		if len(key) == 0 {
+ 			return nil, nil, halfUpgradeNone, halfStatusKeyExtractFailed
+@@ -693,6 +725,9 @@ func deriveTLS13TrafficKey(suite uint16, secret []byte) []byte {
+ 	case tlsSuiteAES256GCMSHA384:
+ 		hashFn = sha512.New384
+ 		keyLen = 32
++	case tlsSuiteChaCha20Poly1305SHA256:
++		hashFn = sha256.New
++		keyLen = 32
+ 	default:
+ 		return nil
+ 	}
+@@ -1055,3 +1090,90 @@ func (w *zxsecVisionConn) Close() error {
+ func (w *zxsecVisionConn) Upstream() any {
+ 	return w.VisionConn
+ }
++
++func deriveOrExtractTLSChaCha20Key(origAEAD cipher.AEAD, vers uint16, suite uint16, trafficSecret []byte) []byte {
++	if vers == tlsVersion13 && len(trafficSecret) > 0 {
++		if key := deriveTLS13TrafficKey(suite, trafficSecret); len(key) == 32 {
++			if verifyChaCha20Key(origAEAD, key) {
++				return key
++			}
++			clear(key)
++		}
++	}
++	return extractVerifiedChaCha20Key(origAEAD)
++}
++
++func extractVerifiedChaCha20Key(origAEAD cipher.AEAD) []byte {
++	rv := reflect.ValueOf(origAEAD)
++	if !rv.IsValid() {
++		return nil
++	}
++	return findChaCha20KeyInValue(rv, 0, func(cand []byte) bool {
++		return verifyChaCha20Key(origAEAD, cand)
++	})
++}
++
++func findChaCha20KeyInValue(v reflect.Value, depth int, verify func([]byte) bool) []byte {
++	if depth > 6 || !v.IsValid() {
++		return nil
++	}
++	for v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
++		if v.IsNil() {
++			return nil
++		}
++		v = v.Elem()
++	}
++	switch v.Kind() {
++	case reflect.Array:
++		if v.Len() == 32 && v.Type().Elem().Kind() == reflect.Uint8 {
++			cand := make([]byte, 32)
++			for i := 0; i < 32; i++ {
++				cand[i] = byte(v.Index(i).Uint())
++			}
++			if verify(cand) {
++				return cand
++			}
++			clear(cand)
++		} else if v.Len() == 8 && v.Type().Elem().Kind() == reflect.Uint32 {
++			if key := testRoundZeroWords(v, 32, verify); len(key) == 32 {
++				return key
++			}
++		}
++	case reflect.Slice:
++		if v.Len() == 32 && v.Type().Elem().Kind() == reflect.Uint8 {
++			cand := make([]byte, 32)
++			for i := 0; i < 32; i++ {
++				cand[i] = byte(v.Index(i).Uint())
++			}
++			if verify(cand) {
++				return cand
++			}
++			clear(cand)
++		}
++	case reflect.Struct:
++		for i := 0; i < v.NumField(); i++ {
++			if key := findChaCha20KeyInValue(v.Field(i), depth+1, verify); len(key) == 32 {
++				return key
++			}
++		}
++	}
++	return nil
++}
++
++func verifyChaCha20Key(origAEAD cipher.AEAD, key []byte) (ok bool) {
++	defer func() {
++		if recover() != nil {
++			ok = false
++		}
++	}()
++	ref, err := chacha20poly1305.New(key)
++	if err != nil {
++		return false
++	}
++	var zeroNonce [12]byte
++	var aad = [5]byte{0x17, 0x03, 0x03, 0x00, 0x10}
++	ct := ref.Seal(nil, zeroNonce[:], nil, aad[:])
++	var plain [16]byte
++	_, err = origAEAD.Open(plain[:0], zeroNonce[:], ct, aad[:])
++	return err == nil
++}
+diff --git a/common/zxsec/zxsec_fpga_test.go b/common/zxsec/zxsec_fpga_test.go
+new file mode 100644
+index 0000000..32682ed
+--- /dev/null
++++ b/common/zxsec/zxsec_fpga_test.go
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: MIT
++package zxsec
++
++import (
++	"bytes"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	gotls "crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"io"
++	"math/big"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	shadowsocks "github.com/sagernet/sing-shadowsocks2"
++	_ "github.com/sagernet/sing-shadowsocks2/shadowaead"
++	_ "github.com/sagernet/sing-shadowsocks2/shadowaead_2022"
++	M "github.com/sagernet/sing/common/metadata"
++
++	"zte/zx279133sec"
++)
++
++type sbSimFPGATransport struct {
++	mu      sync.Mutex
++	staging [8]uint32
++	slots   [512]struct {
++		valid bool
++		alg   uint8
++		key   [32]byte
++	}
++	frames uint32
++}
++
++func (*sbSimFPGATransport) Iface() string   { return "fpga0" }
++func (*sbSimFPGATransport) SrcMAC() [6]byte { return [6]byte{2, 0, 0, 0, 0, 2} }
++func (*sbSimFPGATransport) DstMAC() [6]byte { return [6]byte{2, 0xa7, 0xe5, 0, 0, 1} }
++func (*sbSimFPGATransport) Close() error    { return nil }
++
++func (m *sbSimFPGATransport) CtrlRead(addr uint16) (uint32, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	switch addr {
++	case zx279133sec.FPGARegMagicVer:
++		return zx279133sec.FPGAMagicVerM4, nil
++	case zx279133sec.FPGARegRxDataCount:
++		return m.frames, nil
++	case zx279133sec.FPGARegCryptoCap:
++		return 0x00030007, nil
++	default:
++		return 0, nil
++	}
++}
++
++func (m *sbSimFPGATransport) CtrlWrite(addr uint16, val uint32) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if addr >= zx279133sec.FPGARegKeyDataBase && addr < zx279133sec.FPGARegKeyDataBase+32 && (addr&3) == 0 {
++		m.staging[(addr-zx279133sec.FPGARegKeyDataBase)/4] = val
++		return nil
++	}
++	if addr == zx279133sec.FPGARegKeyMeta && (val&0x80000000) != 0 {
++		slot := val & 0x1ff
++		m.slots[slot].valid = (val & (1 << 12)) != 0
++		m.slots[slot].alg = uint8((val >> 9) & 0x7)
++		if m.slots[slot].valid {
++			for i := 0; i < 8; i++ {
++				binary.BigEndian.PutUint32(m.slots[slot].key[i*4:], m.staging[i])
++			}
++		} else {
++			clear(m.slots[slot].key[:])
++		}
++	}
++	return nil
++}
++
++func (m *sbSimFPGATransport) ExchangeBatchWindow(txFrames [][]byte, rxBufs [][]byte) ([]int, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	outLens := make([]int, len(txFrames))
++	for f, tx := range txFrames {
++		m.frames++
++		rx := rxBufs[f][:len(tx)]
++		copy(rx, tx)
++		rx[19] |= 0x80
++		jobs := int(tx[18])
++		off := zx279133sec.FPGABatchHeaderLen
++		for j := 0; j < jobs; j++ {
++			kid := binary.BigEndian.Uint16(tx[off : off+2])
++			op := tx[off+2]
++			dec := (op & 0x80) != 0
++			alg := op & 0x0f
++			aadLen := int(binary.BigEndian.Uint16(tx[off+4 : off+6]))
++			dLen := int(binary.BigEndian.Uint16(tx[off+6 : off+8]))
++			nonce := tx[off+8 : off+20]
++			aad := tx[off+24 : off+24+aadLen]
++			dPos := off + 24 + aadLen
++			tPos := dPos + dLen
++			pad := (-(aadLen + dLen)) & 7
++
++			if kid >= 512 || !m.slots[kid].valid || m.slots[kid].alg != alg {
++				rx[off+3] = 0x02
++			} else {
++				var aead interface {
++					Seal(dst, nonce, plaintext, additionalData []byte) []byte
++					Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error)
++				}
++				switch alg {
++				case zx279133sec.FPGAAlgAES128GCM:
++					aead, _ = newSoftwareAESGCM(m.slots[kid].key[:16])
++				case zx279133sec.FPGAAlgAES256GCM:
++					aead, _ = newSoftwareAESGCM(m.slots[kid].key[:32])
++				case zx279133sec.FPGAAlgChaCha20Poly1305:
++					aead, _ = zx279133sec.NewSoftwareChaCha20Poly1305(m.slots[kid].key[:32])
++				}
++				if !dec {
++					ct := aead.Seal(nil, nonce, tx[dPos:dPos+dLen], aad)
++					rx[off+3] = 0
++					copy(rx[dPos:dPos+dLen], ct[:dLen])
++					copy(rx[tPos:tPos+16], ct[dLen:])
++				} else {
++					full := make([]byte, dLen+16)
++					copy(full, tx[dPos:dPos+dLen])
++					copy(full[dLen:], tx[tPos:tPos+16])
++					pt, err := aead.Open(nil, nonce, full, aad)
++					if err != nil {
++						rx[off+3] = 1
++						clear(rx[dPos : tPos+16])
++					} else {
++						rx[off+3] = 0
++						copy(rx[dPos:dPos+dLen], pt)
++					}
++				}
++			}
++			off += zx279133sec.FPGAJobHeaderLen + aadLen + dLen + zx279133sec.FPGATagLen + pad
++		}
++		outLens[f] = len(tx)
++	}
++	return outLens, nil
++}
++
++func makeSBTestCert(t *testing.T) gotls.Certificate {
++	t.Helper()
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		Subject:      pkix.Name{CommonName: "fpga.local"},
++		DNSNames:     []string{"fpga.local"},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return gotls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
++}
++
++func TestZXSecFPGAModeBSingBoxTLSAndSS2022(t *testing.T) {
++	t.Setenv(zx279133sec.EnvPrismFPGAOffload, "all")
++	sim := &sbSimFPGATransport{}
++	cleanFPGA := zx279133sec.SetFPGATransportForTest(sim)
++	defer cleanFPGA()
++
++	resetZXSecStats()
++	initZXSecWithOpener(func() (zxsecBackend, error) {
++		return nil, errors.New("mock sec offline")
++	})
++	defer func() {
++		initZXSecWithOpener(nil)
++		resetZXSecStats()
++	}()
++
++	cert := makeSBTestCert(t)
++	cRaw, sRaw := net.Pipe()
++	sTLS := gotls.Server(sRaw, &gotls.Config{
++		Certificates: []gotls.Certificate{cert},
++		MinVersion:   gotls.VersionTLS12,
++		MaxVersion:   gotls.VersionTLS12,
++		CipherSuites: []uint16{gotls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256},
++	})
++	cTLS := gotls.Client(cRaw, &gotls.Config{
++		ServerName:         "fpga.local",
++		InsecureSkipVerify: true,
++		MinVersion:         gotls.VersionTLS12,
++		MaxVersion:         gotls.VersionTLS12,
++		CipherSuites:       []uint16{gotls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256},
++	})
++	errCh := make(chan error, 1)
++	go func() { errCh <- sTLS.Handshake() }()
++	if err := cTLS.Handshake(); err != nil {
++		t.Fatalf("client handshake: %v", err)
++	}
++	if err := <-errCh; err != nil {
++		t.Fatalf("server handshake: %v", err)
++	}
++	zx279133sec.UpgradeTLSConn(cTLS)
++	zx279133sec.UpgradeTLSConn(sTLS)
++
++	msg := bytes.Repeat([]byte("SingBox-Artix7-FPGA-TLS!"), 32)
++	done := make(chan error, 1)
++	go func() {
++		buf := make([]byte, len(msg))
++		if _, rErr := io.ReadFull(sTLS, buf); rErr != nil {
++			done <- rErr
++			return
++		}
++		_, wErr := sTLS.Write(buf)
++		done <- wErr
++	}()
++	if _, err := cTLS.Write(msg); err != nil {
++		t.Fatal(err)
++	}
++	echo := make([]byte, len(msg))
++	if _, err := io.ReadFull(cTLS, echo); err != nil {
++		t.Fatal(err)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	_ = cTLS.Close()
++	_ = sTLS.Close()
++
++	// SS & SS-2022 ChaCha20-Poly1305 wrap verification
++	rawSS, err := shadowsocks.CreateMethod(t.Context(), "chacha20-ietf-poly1305", shadowsocks.MethodOptions{Password: "fpga-sb-pass"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	wrappedSS := zx279133sec.WrapSSMethod("chacha20-ietf-poly1305", "fpga-sb-pass", time.Now, shadowsocks.Method(rawSS))
++	if wrappedSS == shadowsocks.Method(rawSS) {
++		t.Fatalf("expected chacha20-ietf-poly1305 method to be upgraded by WrapSSMethod")
++	}
++
++	key32 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x77}, 32))
++	raw2022, err := shadowsocks.CreateMethod(t.Context(), "2022-blake3-chacha20-poly1305", shadowsocks.MethodOptions{Password: key32})
++	if err != nil {
++		t.Fatal(err)
++	}
++	wrapped2022 := zx279133sec.WrapSSMethod("2022-blake3-chacha20-poly1305", key32, time.Now, raw2022)
++	if wrapped2022 == shadowsocks.Method(raw2022) {
++		t.Fatalf("expected 2022-blake3-chacha20-poly1305 method to be upgraded by WrapSSMethod")
++	}
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	dest := M.ParseSocksaddrHostPort("fpga.local", 443)
++	payload := bytes.Repeat([]byte("SingBox-SS2022-16KiB!"), 800)
++	srvDone := make(chan error, 1)
++	go func() {
++		pRaw, aErr := ln.Accept()
++		if aErr != nil {
++			srvDone <- aErr
++			return
++		}
++		defer pRaw.Close()
++		_, _ = io.Copy(io.Discard, pRaw)
++		srvDone <- nil
++	}()
++	cDial, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	ssConn, err := wrapped2022.DialConn(cDial, dest)
++	if err != nil {
++		_ = cDial.Close()
++		t.Fatal(err)
++	}
++	if _, err := ssConn.Write(payload); err != nil {
++		_ = ssConn.Close()
++		t.Fatal(err)
++	}
++	_ = ssConn.Close()
++	<-srvDone
++
++	if got := currentZXSecStats().ActiveSessions; got != 0 {
++		t.Fatalf("expected 0 leaked active sessions, got %d", got)
++	}
++	if currentZXSecTLSStats().UpgradeOKChaCha20 == 0 {
++		t.Fatalf("expected UpgradeOKChaCha20 > 0")
++	}
++	rawJSON, err := json.Marshal(zx279133sec.GetTelemetrySnapshot())
++	if err != nil || !bytes.Contains(rawJSON, []byte(`"fpga":`)) {
++		t.Fatalf("expected fpga key in /zxsec JSON")
++	}
++}
+diff --git a/third_party/go-zx279133-sec/fpga_arena_batch.go b/third_party/go-zx279133-sec/fpga_arena_batch.go
+new file mode 100644
+index 0000000..9ad6b75
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_arena_batch.go
+@@ -0,0 +1,746 @@
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"encoding/binary"
++	"io"
++	"sync"
++)
++
++const (
++	fpgaArenaSmallBypassBytes = 256
++	fpgaArenaMinHWBytes       = 64
++	fpgaArenaMaxSSChunks      = 64
++)
++
++type fpgaCoalItem struct {
++	job  FPGAJob
++	err  error
++	done chan struct{}
++}
++
++var fpgaCoalPool = sync.Pool{
++	New: func() any {
++		return &fpgaCoalItem{done: make(chan struct{}, 1)}
++	},
++}
++
++func (e *FPGAEngine) submitArenaCoalesced(job *FPGAJob) error {
++	if e == nil || e.arena == nil {
++		return ErrUnavailable
++	}
++	if e.inCooldown() {
++		return ErrUnavailable
++	}
++
++	e.coalMu.Lock()
++	if e.coalLeader {
++		it := fpgaCoalPool.Get().(*fpgaCoalItem)
++		it.job = *job
++		it.err = nil
++		e.coalQueue = append(e.coalQueue, it)
++		e.coalMu.Unlock()
++
++		<-it.done
++		*job = it.job
++		err := it.err
++		it.job = FPGAJob{}
++		fpgaCoalPool.Put(it)
++		return err
++	}
++	e.coalLeader = true
++	e.arenaBusy.Add(1)
++	e.coalMu.Unlock()
++
++	defer func() {
++		e.arenaBusy.Add(-1)
++	}()
++
++	leadErr := e.runArenaLeaderBatch(job)
++
++	for {
++		e.coalMu.Lock()
++		if len(e.coalQueue) == 0 {
++			e.coalLeader = false
++			e.coalMu.Unlock()
++			return leadErr
++		}
++		nextLead := e.coalQueue[0]
++		copy(e.coalQueue, e.coalQueue[1:])
++		e.coalQueue[len(e.coalQueue)-1] = nil
++		e.coalQueue = e.coalQueue[:len(e.coalQueue)-1]
++		e.coalMu.Unlock()
++
++		nextLead.err = e.runArenaLeaderBatch(&nextLead.job)
++		nextLead.done <- struct{}{}
++	}
++}
++
++func (e *FPGAEngine) runArenaLeaderBatch(first *FPGAJob) error {
++	slotOff, slotBuf, ok := e.arena.TryAcquireSlot()
++	if !ok {
++		return ErrUnavailable
++	}
++	defer e.arena.ReleaseSlot(slotOff)
++
++	slotCap := len(slotBuf)
++	need0 := len(first.AAD) + len(first.Data)
++	if need0 > slotCap {
++		return ErrInvalidArg
++	}
++
++	var batch [32]*fpgaCoalItem
++	var descs [32]fpgaKernelJobDesc
++	var dataOffs [32]int
++
++	off := 0
++	aadOff0 := uint32(0)
++	if len(first.AAD) > 0 {
++		aadOff0 = slotOff + uint32(off)
++		copy(slotBuf[off:off+len(first.AAD)], first.AAD)
++		off += len(first.AAD)
++	}
++	inOff0 := slotOff + uint32(off)
++	dataOffs[0] = off
++	if len(first.Data) > 0 {
++		copy(slotBuf[off:off+len(first.Data)], first.Data)
++		off += len(first.Data)
++	}
++	descs[0] = fpgaKernelJobDesc{
++		AADOff:  aadOff0,
++		InOff:   inOff0,
++		OutOff:  inOff0,
++		KeyID:   first.KeyID,
++		AADLen:  uint16(len(first.AAD)),
++		DataLen: uint16(len(first.Data)),
++		Alg:     first.Alg,
++	}
++	if first.Decrypt {
++		descs[0].Decrypt = 1
++		descs[0].Tag = first.Tag
++	}
++	copy(descs[0].Nonce[:], first.Nonce[:])
++
++	cnt := 1
++	e.coalMu.Lock()
++	for len(e.coalQueue) > 0 && cnt < len(descs) {
++		cand := e.coalQueue[0]
++		cNeed := len(cand.job.AAD) + len(cand.job.Data)
++		if off+cNeed > slotCap {
++			break
++		}
++		e.coalQueue = e.coalQueue[1:]
++		batch[cnt] = cand
++
++		var aOff uint32
++		if len(cand.job.AAD) > 0 {
++			aOff = slotOff + uint32(off)
++			copy(slotBuf[off:off+len(cand.job.AAD)], cand.job.AAD)
++			off += len(cand.job.AAD)
++		}
++		dOff := slotOff + uint32(off)
++		dataOffs[cnt] = off
++		if len(cand.job.Data) > 0 {
++			copy(slotBuf[off:off+len(cand.job.Data)], cand.job.Data)
++			off += len(cand.job.Data)
++		}
++		descs[cnt] = fpgaKernelJobDesc{
++			AADOff:  aOff,
++			InOff:   dOff,
++			OutOff:  dOff,
++			KeyID:   cand.job.KeyID,
++			AADLen:  uint16(len(cand.job.AAD)),
++			DataLen: uint16(len(cand.job.Data)),
++			Alg:     cand.job.Alg,
++		}
++		if cand.job.Decrypt {
++			descs[cnt].Decrypt = 1
++			descs[cnt].Tag = cand.job.Tag
++		}
++		copy(descs[cnt].Nonce[:], cand.job.Nonce[:])
++		cnt++
++	}
++	e.coalMu.Unlock()
++
++	err := e.arena.SubmitDescs(descs[:cnt])
++	if err != nil {
++		e.recordWindowError()
++		for i := 1; i < cnt; i++ {
++			batch[i].err = err
++			batch[i].done <- struct{}{}
++		}
++		return err
++	}
++
++	e.recordWindowSuccess(1, cnt, cnt)
++
++	first.Status = descs[0].Status
++	if first.Status == 0 {
++		if len(first.Data) > 0 && len(first.OutData) >= len(first.Data) {
++			copy(first.OutData[:len(first.Data)], slotBuf[dataOffs[0]:dataOffs[0]+len(first.Data)])
++		}
++		if !first.Decrypt {
++			first.OutTag = descs[0].Tag
++		}
++	}
++
++	for i := 1; i < cnt; i++ {
++		it := batch[i]
++		it.job.Status = descs[i].Status
++		if it.job.Status == 0 {
++			dLen := len(it.job.Data)
++			if dLen > 0 && len(it.job.OutData) >= dLen {
++				copy(it.job.OutData[:dLen], slotBuf[dataOffs[i]:dataOffs[i]+dLen])
++			}
++			if !it.job.Decrypt {
++				it.job.OutTag = descs[i].Tag
++			}
++		}
++		it.err = nil
++		it.done <- struct{}{}
++	}
++	return nil
++}
++
++func (e *FPGAEngine) submitJobsViaArena(jobs []FPGAJob) error {
++	slotOff, slotBuf, ok := e.arena.TryAcquireSlot()
++	if !ok {
++		return ErrUnavailable
++	}
++	defer e.arena.ReleaseSlot(slotOff)
++
++	slotCap := len(slotBuf)
++	var descs [fpgaArenaMaxSSChunks]fpgaKernelJobDesc
++	var dataOffs [fpgaArenaMaxSSChunks]int
++
++	idx := 0
++	for idx < len(jobs) {
++		off := 0
++		cnt := 0
++		start := idx
++		for idx < len(jobs) && cnt < len(descs) {
++			j := &jobs[idx]
++			need := len(j.AAD) + len(j.Data)
++			if need > slotCap {
++				return ErrInvalidArg
++			}
++			if cnt > 0 && off+need > slotCap {
++				break
++			}
++			var aOff uint32
++			if len(j.AAD) > 0 {
++				aOff = slotOff + uint32(off)
++				copy(slotBuf[off:off+len(j.AAD)], j.AAD)
++				off += len(j.AAD)
++			}
++			dOff := slotOff + uint32(off)
++			dataOffs[cnt] = off
++			if len(j.Data) > 0 {
++				copy(slotBuf[off:off+len(j.Data)], j.Data)
++				off += len(j.Data)
++			}
++			descs[cnt] = fpgaKernelJobDesc{
++				AADOff:  aOff,
++				InOff:   dOff,
++				OutOff:  dOff,
++				KeyID:   j.KeyID,
++				AADLen:  uint16(len(j.AAD)),
++				DataLen: uint16(len(j.Data)),
++				Alg:     j.Alg,
++			}
++			if j.Decrypt {
++				descs[cnt].Decrypt = 1
++				descs[cnt].Tag = j.Tag
++			}
++			copy(descs[cnt].Nonce[:], j.Nonce[:])
++			cnt++
++			idx++
++		}
++		if err := e.arena.SubmitDescs(descs[:cnt]); err != nil {
++			e.recordWindowError()
++			return err
++		}
++		e.recordWindowSuccess(1, cnt, cnt)
++		for k := 0; k < cnt; k++ {
++			j := &jobs[start+k]
++			j.Status = descs[k].Status
++			if j.Status == 0 {
++				if len(j.Data) > 0 && len(j.OutData) >= len(j.Data) {
++					copy(j.OutData[:len(j.Data)], slotBuf[dataOffs[k]:dataOffs[k]+len(j.Data)])
++				}
++				if !j.Decrypt {
++					j.OutTag = descs[k].Tag
++				}
++			}
++		}
++	}
++	return nil
++}
++
++// encodeFPGASlotChunks encrypts 1..64 Shadowsocks chunks (each up to 16,383B)
++// contiguously inside a borrowed 64 KiB Arena slot in ONE SubmitDescs ioctl.
++func encodeFPGASlotChunks(
++	fpga *fpgaAEAD,
++	nonce []byte,
++	maxChunk int,
++	src []byte,
++	slotOff uint32,
++	slotBuf []byte,
++) (consumed int, wireBytes int, err error) {
++	maxHW := fpga.eng.maxJobDataLen()
++	if maxChunk <= 0 || maxChunk > 0x3fff {
++		maxChunk = 0x3fff
++	}
++	if maxChunk > maxHW {
++		maxChunk = maxHW
++	}
++
++	var curNonce [12]byte
++	copy(curNonce[:], nonce)
++
++	var descs [fpgaArenaMaxSSChunks]fpgaKernelJobDesc
++	var tagPos [fpgaArenaMaxSSChunks]int
++	var payLens [fpgaArenaMaxSSChunks]int
++	hwCnt := 0
++
++	slotCap := len(slotBuf)
++	off := 0
++	rem := src
++	nChunks := 0
++
++	for len(rem) > 0 && nChunks < fpgaArenaMaxSSChunks {
++		n := len(rem)
++		if n > maxChunk {
++			n = maxChunk
++		}
++		wireNeed := ssHdrLen + n + FPGATagLen
++		if off+wireNeed > slotCap {
++			break
++		}
++		chunk := rem[:n]
++		rem = rem[n:]
++		consumed += n
++		nChunks++
++
++		var lenHdr [2]byte
++		binary.BigEndian.PutUint16(lenHdr[:], uint16(n))
++		fpga.soft.Seal(slotBuf[off:off], curNonce[:], lenHdr[:], nil)
++		fpga.statsBucket().tx.recordSW(2, FallbackShortPayload)
++		SSIncreaseNonce(curNonce[:])
++		off += ssHdrLen
++
++		if n >= fpgaArenaMinHWBytes {
++			copy(slotBuf[off:off+n], chunk)
++			pOff := slotOff + uint32(off)
++			descs[hwCnt] = fpgaKernelJobDesc{
++				InOff:   pOff,
++				OutOff:  pOff,
++				KeyID:   fpga.slot,
++				DataLen: uint16(n),
++				Alg:     fpga.alg,
++				Decrypt: 0,
++			}
++			copy(descs[hwCnt].Nonce[:], curNonce[:])
++			tagPos[hwCnt] = off + n
++			payLens[hwCnt] = n
++			hwCnt++
++		} else {
++			fpga.soft.Seal(slotBuf[off:off], curNonce[:], chunk, nil)
++			fpga.statsBucket().tx.recordSW(n, FallbackShortPayload)
++		}
++		SSIncreaseNonce(curNonce[:])
++		off += n + FPGATagLen
++	}
++
++	if nChunks == 0 {
++		return 0, 0, ErrInvalidArg
++	}
++
++	if hwCnt > 0 {
++		fpga.eng.arenaBusy.Add(1)
++		subErr := fpga.eng.arena.SubmitDescs(descs[:hwCnt])
++		fpga.eng.arenaBusy.Add(-1)
++		if subErr != nil {
++			fpga.eng.recordWindowError()
++			return 0, 0, subErr
++		}
++		fpga.eng.recordWindowSuccess(1, hwCnt, hwCnt)
++		for k := 0; k < hwCnt; k++ {
++			if descs[k].Status != 0 {
++				return 0, 0, ErrAuthFailed
++			}
++			tp := tagPos[k]
++			copy(slotBuf[tp:tp+FPGATagLen], descs[k].Tag[:])
++			fpga.statsBucket().tx.recordHW(payLens[k])
++		}
++	}
++
++	copy(nonce, curNonce[:])
++	return consumed, off, nil
++}
++
++type fpgaPlannedSSChunk struct {
++	pos   int
++	pLen  int
++	nonce [12]byte
++}
++
++// decodeFPGASlotFrames performs 18B length-header lookahead across all complete
++// Shadowsocks chunks in slotBuf[:total] (from 64x small chunks up to 3x 16,383B
++// chunks) and decrypts ALL payloads in ONE single SubmitDescs ioctl.
++func (r *SSArenaReader) decodeFPGASlotFrames(
++	fpga *fpgaAEAD,
++	nonce []byte,
++	dst []byte,
++	slotOff uint32,
++	slotBuf []byte,
++	total int,
++) (int, error) {
++	maxHW := fpga.eng.maxJobDataLen()
++
++	var scanNonce [12]byte
++	copy(scanNonce[:], nonce)
++	pos := 0
++	hasPend := r.hasPendingLen
++	pendLen := r.pendingLen
++
++	finalNonce := scanNonce
++	finalPos := 0
++	finalHasPend := hasPend
++	finalPendLen := pendLen
++
++	var chunks [fpgaArenaMaxSSChunks]fpgaPlannedSSChunk
++	nChunks := 0
++	plannedPlain := 0
++
++	for nChunks < fpgaArenaMaxSSChunks {
++		if !hasPend {
++			if total-pos < ssHdrLen {
++				break
++			}
++			var hdrDec [2]byte
++			if _, err := fpga.soft.Open(hdrDec[:0], scanNonce[:], slotBuf[pos:pos+ssHdrLen], nil); err != nil {
++				if nChunks == 0 {
++					return 0, ErrAuthFailed
++				}
++				break
++			}
++			pLen := int(binary.BigEndian.Uint16(hdrDec[:]))
++			if pLen > r.maxChunk || pLen > maxHW {
++				if nChunks == 0 {
++					if pLen > r.maxChunk {
++						return 0, ErrInvalidArg
++					}
++					break
++				}
++				break
++			}
++			fpga.statsBucket().rx.recordSW(2, FallbackShortPayload)
++			SSIncreaseNonce(scanNonce[:])
++			pos += ssHdrLen
++			hasPend = true
++			pendLen = pLen
++			finalNonce = scanNonce
++			finalPos = pos
++			finalHasPend = true
++			finalPendLen = pendLen
++		}
++
++		need := pendLen + FPGATagLen
++		if total-pos < need {
++			break
++		}
++		if nChunks > 0 && len(dst)-plannedPlain < pendLen {
++			break
++		}
++
++		chunks[nChunks] = fpgaPlannedSSChunk{
++			pos:   pos,
++			pLen:  pendLen,
++			nonce: scanNonce,
++		}
++		SSIncreaseNonce(scanNonce[:])
++		pos += need
++		plannedPlain += pendLen
++		hasPend = false
++
++		finalNonce = scanNonce
++		finalPos = pos
++		finalHasPend = false
++		finalPendLen = 0
++		nChunks++
++
++		if plannedPlain >= len(dst) {
++			break
++		}
++	}
++
++	if nChunks == 0 {
++		copy(nonce, finalNonce[:])
++		r.hasPendingLen = finalHasPend
++		r.pendingLen = finalPendLen
++		r.saveRxStash(slotBuf[finalPos:total])
++		return 0, nil
++	}
++
++	// Adaptive fast-bypass: single isolated small packet (<256B) when FPGA queue is idle
++	// executes inline in L1 cache (~1.0us, zero ioctl syscall!).
++	useSWBypass := (nChunks == 1 && chunks[0].pLen < fpgaArenaSmallBypassBytes &&
++		fpga.eng.arenaBusy.Load() == 0)
++
++	if !useSWBypass {
++		var descs [fpgaArenaMaxSSChunks]fpgaKernelJobDesc
++		var descChunkIdx [fpgaArenaMaxSSChunks]int
++		hwCnt := 0
++
++		for i := 0; i < nChunks; i++ {
++			c := &chunks[i]
++			if c.pLen == 0 {
++				continue
++			}
++			pOff := slotOff + uint32(c.pos)
++			descs[hwCnt] = fpgaKernelJobDesc{
++				InOff:   pOff,
++				OutOff:  pOff,
++				KeyID:   fpga.slot,
++				DataLen: uint16(c.pLen),
++				Alg:     fpga.alg,
++				Decrypt: 1,
++				Nonce:   c.nonce,
++			}
++			copy(descs[hwCnt].Tag[:], slotBuf[c.pos+c.pLen:c.pos+c.pLen+FPGATagLen])
++			descChunkIdx[hwCnt] = i
++			hwCnt++
++		}
++
++		if hwCnt > 0 {
++			fpga.eng.arenaBusy.Add(1)
++			subErr := fpga.eng.arena.SubmitDescs(descs[:hwCnt])
++			fpga.eng.arenaBusy.Add(-1)
++			if subErr != nil {
++				fpga.eng.recordWindowError()
++				return 0, subErr
++			}
++			fpga.eng.recordWindowSuccess(1, hwCnt, hwCnt)
++			for k := 0; k < hwCnt; k++ {
++				if descs[k].Status != 0 {
++					return 0, ErrAuthFailed
++				}
++				fpga.statsBucket().rx.recordHW(chunks[descChunkIdx[k]].pLen)
++			}
++		}
++	}
++
++	outN := 0
++	for i := 0; i < nChunks; i++ {
++		c := &chunks[i]
++		if c.pLen == 0 {
++			if _, err := fpga.soft.Open(nil, c.nonce[:], slotBuf[c.pos:c.pos+FPGATagLen], nil); err != nil {
++				return outN, ErrAuthFailed
++			}
++			fpga.statsBucket().rx.recordSW(0, FallbackShortPayload)
++			continue
++		}
++		var plain []byte
++		if useSWBypass {
++			var err error
++			plain, err = fpga.soft.Open(slotBuf[c.pos:c.pos], c.nonce[:], slotBuf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
++			if err != nil {
++				return outN, ErrAuthFailed
++			}
++			fpga.statsBucket().rx.recordSW(c.pLen, FallbackShortPayload)
++		} else {
++			plain = slotBuf[c.pos : c.pos+c.pLen]
++		}
++
++		copied := copy(dst[outN:], plain)
++		outN += copied
++		if copied < len(plain) {
++			r.savePlainStash(plain[copied:])
++		}
++	}
++
++	copy(nonce, finalNonce[:])
++	r.hasPendingLen = finalHasPend
++	r.pendingLen = finalPendLen
++	r.saveRxStash(slotBuf[finalPos:total])
++	return outN, nil
++}
++
++// readIntoFPGATransport provides multi-chunk header-lookahead batching even when
++// running over the fallback AF_PACKET transport (e.g. mock transport unit tests).
++func (r *SSArenaReader) readIntoFPGATransport(fpga *fpgaAEAD, nonce []byte, dst []byte, src io.Reader) (int, error) {
++	if fpga.eng == nil || fpga.eng.inCooldown() {
++		return r.readIntoSoftware(nonce, dst, src)
++	}
++	maxHW := fpga.eng.maxJobDataLen()
++	for !r.hasCompleteWork() {
++		if cap(r.swBuf) < 32768 {
++			r.swBuf = make([]byte, 32768)
++		}
++		n, err := src.Read(r.swBuf[:32768])
++		if n > 0 {
++			r.rxStash = append(r.rxStash, r.swBuf[:n]...)
++			if !r.hasPendingLen && len(r.rxStash) >= ssHdrLen {
++				break
++			}
++		}
++		if err != nil {
++			if len(r.rxStash) > 0 && r.hasCompleteWork() {
++				break
++			}
++			if err == io.EOF && (len(r.rxStash) > 0 || r.hasPendingLen) {
++				return 0, io.ErrUnexpectedEOF
++			}
++			return 0, err
++		}
++	}
++	if r.hasPendingLen && r.pendingLen > maxHW {
++		return r.readIntoSoftware(nonce, dst, src)
++	}
++
++	buf := r.rxStash
++	total := len(buf)
++
++	var scanNonce [12]byte
++	copy(scanNonce[:], nonce)
++	pos := 0
++	hasPend := r.hasPendingLen
++	pendLen := r.pendingLen
++	finalNonce := scanNonce
++	finalPos := 0
++	finalHasPend := hasPend
++	finalPendLen := pendLen
++
++	var chunks [16]fpgaPlannedSSChunk
++	nChunks := 0
++	plannedPlain := 0
++
++	for nChunks < len(chunks) {
++		if !hasPend {
++			if total-pos < ssHdrLen {
++				break
++			}
++			var hdrDec [2]byte
++			if _, err := fpga.soft.Open(hdrDec[:0], scanNonce[:], buf[pos:pos+ssHdrLen], nil); err != nil {
++				if nChunks == 0 {
++					return 0, ErrAuthFailed
++				}
++				break
++			}
++			pLen := int(binary.BigEndian.Uint16(hdrDec[:]))
++			if pLen > r.maxChunk {
++				if nChunks == 0 {
++					return 0, ErrInvalidArg
++				}
++				break
++			}
++			if pLen > maxHW {
++				break
++			}
++			fpga.statsBucket().rx.recordSW(2, FallbackShortPayload)
++			SSIncreaseNonce(scanNonce[:])
++			pos += ssHdrLen
++			hasPend = true
++			pendLen = pLen
++			finalNonce = scanNonce
++			finalPos = pos
++			finalHasPend = true
++			finalPendLen = pendLen
++		}
++		need := pendLen + FPGATagLen
++		if total-pos < need {
++			break
++		}
++		if nChunks > 0 && len(dst)-plannedPlain < pendLen {
++			break
++		}
++		chunks[nChunks] = fpgaPlannedSSChunk{pos: pos, pLen: pendLen, nonce: scanNonce}
++		SSIncreaseNonce(scanNonce[:])
++		pos += need
++		plannedPlain += pendLen
++		hasPend = false
++		finalNonce = scanNonce
++		finalPos = pos
++		finalHasPend = false
++		finalPendLen = 0
++		nChunks++
++		if plannedPlain >= len(dst) {
++			break
++		}
++	}
++
++	if nChunks == 0 {
++		copy(nonce, finalNonce[:])
++		r.hasPendingLen = finalHasPend
++		r.pendingLen = finalPendLen
++		if finalPos > 0 {
++			rem := total - finalPos
++			copy(r.rxStash[:rem], r.rxStash[finalPos:total])
++			r.rxStash = r.rxStash[:rem]
++		}
++		return r.readIntoSoftware(nonce, dst, src)
++	}
++
++	var jobs [16]FPGAJob
++	var jobChunk [16]int
++	hwCnt := 0
++	for i := 0; i < nChunks; i++ {
++		c := &chunks[i]
++		if c.pLen >= fpga.minBytes {
++			jobs[hwCnt] = FPGAJob{
++				KeyID:   fpga.slot,
++				Alg:     fpga.alg,
++				Decrypt: true,
++				Nonce:   c.nonce,
++				Data:    buf[c.pos : c.pos+c.pLen],
++				OutData: buf[c.pos : c.pos+c.pLen],
++			}
++			copy(jobs[hwCnt].Tag[:], buf[c.pos+c.pLen:c.pos+c.pLen+FPGATagLen])
++			jobChunk[hwCnt] = i
++			hwCnt++
++		}
++	}
++	if hwCnt > 0 {
++		if err := fpga.eng.SubmitJobs(jobs[:hwCnt]); err != nil {
++			return r.readIntoSoftware(nonce, dst, src)
++		}
++		for k := 0; k < hwCnt; k++ {
++			if jobs[k].Status != 0 {
++				return 0, ErrAuthFailed
++			}
++			fpga.statsBucket().rx.recordHW(chunks[jobChunk[k]].pLen)
++		}
++	}
++
++	outN := 0
++	for i := 0; i < nChunks; i++ {
++		c := &chunks[i]
++		var plain []byte
++		if c.pLen < fpga.minBytes {
++			var err error
++			plain, err = fpga.soft.Open(buf[c.pos:c.pos], c.nonce[:], buf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
++			if err != nil {
++				return outN, ErrAuthFailed
++			}
++			fpga.statsBucket().rx.recordSW(c.pLen, FallbackShortPayload)
++		} else {
++			plain = buf[c.pos : c.pos+c.pLen]
++		}
++		copied := copy(dst[outN:], plain)
++		outN += copied
++		if copied < len(plain) {
++			r.savePlainStash(plain[copied:])
++		}
++	}
++
++	copy(nonce, finalNonce[:])
++	r.hasPendingLen = finalHasPend
++	r.pendingLen = finalPendLen
++	rem := total - finalPos
++	if rem > 0 {
++		copy(r.rxStash[:rem], r.rxStash[finalPos:total])
++	}
++	r.rxStash = r.rxStash[:rem]
++	return outN, nil
++}
+diff --git a/third_party/go-zx279133-sec/fpga_arena_linux.go b/third_party/go-zx279133-sec/fpga_arena_linux.go
+new file mode 100644
+index 0000000..84ba91b
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_arena_linux.go
+@@ -0,0 +1,411 @@
++//go:build linux
++
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"math/bits"
++	"os"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"unsafe"
++)
++
++const (
++	fpgaDevPath = "/dev/zte-fpga-crypto"
++
++	fpgaIocGetInfo     uintptr = 0x80505a01
++	fpgaIocCtrlOp      uintptr = 0xc0085a02
++	fpgaIocKeyOp       uintptr = 0x40245a03
++	fpgaIocSubmitBatch uintptr = 0xc0105a04
++	fpgaIocSubmitAsync uintptr = 0xc0105a05
++	fpgaIocReap        uintptr = 0xc0105a06
++
++	fpgaCapRing8     uint32 = 1 << 4
++	fpgaCapCont64K   uint32 = 1 << 5
++	fpgaCapRing16OOO uint32 = 1 << 6
++	fpgaCapFast2G5   uint32 = 1 << 7
++)
++
++type fpgaKernelInfo struct {
++	ArenaSize      uint32
++	SlotSize       uint32
++	NumSlots       uint32
++	RingWindow     uint32
++	MaxRecordBytes uint32
++	MagicVer       uint32
++	CryptoCap      uint32
++	LinkUp         uint32
++	TXFrames       uint64
++	RXFrames       uint64
++	BatchCalls     uint64
++	TotalJobs      uint64
++	TotalBytes     uint64
++	Timeouts       uint64
++}
++
++type fpgaKernelCtrlReq struct {
++	Addr     uint16
++	Write    uint8
++	Reserved uint8
++	Val      uint32
++}
++
++type fpgaKernelKeyReq struct {
++	Slot  uint16
++	Alg   uint8
++	Valid uint8
++	Key   [32]byte
++}
++
++type fpgaKernelJobDesc struct {
++	AADOff   uint32
++	InOff    uint32
++	OutOff   uint32
++	KeyID    uint16
++	AADLen   uint16
++	DataLen  uint16
++	Alg      uint8
++	Decrypt  uint8
++	Nonce    [12]byte
++	Tag      [16]byte
++	Status   uint8
++	Reserved [7]byte
++}
++
++type fpgaKernelBatchReq struct {
++	JobsPtr uint64
++	NumJobs uint32
++	Flags   uint32
++}
++
++type fpgaKernelAsyncReq struct {
++	JobsPtr uint64
++	NumJobs uint32
++	Cookie  uint32
++}
++
++var (
++	_ [80 - unsafe.Sizeof(fpgaKernelInfo{})]byte
++	_ [unsafe.Sizeof(fpgaKernelInfo{}) - 80]byte
++	_ [8 - unsafe.Sizeof(fpgaKernelCtrlReq{})]byte
++	_ [unsafe.Sizeof(fpgaKernelCtrlReq{}) - 8]byte
++	_ [36 - unsafe.Sizeof(fpgaKernelKeyReq{})]byte
++	_ [unsafe.Sizeof(fpgaKernelKeyReq{}) - 36]byte
++	_ [56 - unsafe.Sizeof(fpgaKernelJobDesc{})]byte
++	_ [unsafe.Sizeof(fpgaKernelJobDesc{}) - 56]byte
++	_ [16 - unsafe.Sizeof(fpgaKernelBatchReq{})]byte
++	_ [unsafe.Sizeof(fpgaKernelBatchReq{}) - 16]byte
++)
++
++// fpgaArenaDevice wraps /dev/zte-fpga-crypto 1 MiB cached mmap Arena + XMAC0 IDM fastpath.
++type fpgaArenaDevice struct {
++	file     *os.File
++	fd       uintptr
++	arena    []byte
++	info     fpgaKernelInfo
++	freeMask atomic.Uint32
++	closeMu  sync.Mutex
++	closed     bool
++	submitHook      func([]fpgaKernelJobDesc) error
++	submitAsyncHook func([]fpgaKernelJobDesc) (uint32, error)
++	reapHook        func(uint32, []fpgaKernelJobDesc) error
++}
++
++func openFPGAArenaDevice() (*fpgaArenaDevice, error) {
++	f, err := os.OpenFile(fpgaDevPath, os.O_RDWR, 0)
++	if err != nil {
++		return nil, err
++	}
++	var info fpgaKernelInfo
++	if _, _, errno := syscall.Syscall(
++		syscall.SYS_IOCTL,
++		f.Fd(),
++		fpgaIocGetInfo,
++		uintptr(unsafe.Pointer(&info)),
++	); errno != 0 {
++		_ = f.Close()
++		return nil, errno
++	}
++	if !isSupportedFPGAMagicVer(info.MagicVer) || info.CryptoCap == 0 ||
++		info.ArenaSize == 0 || info.SlotSize == 0 || info.NumSlots == 0 || info.NumSlots > 32 {
++		_ = f.Close()
++		return nil, ErrUnavailable
++	}
++	arena, err := syscall.Mmap(
++		int(f.Fd()),
++		0,
++		int(info.ArenaSize),
++		syscall.PROT_READ|syscall.PROT_WRITE,
++		syscall.MAP_SHARED,
++	)
++	if err != nil {
++		_ = f.Close()
++		return nil, err
++	}
++	d := &fpgaArenaDevice{
++		file:  f,
++		fd:    f.Fd(),
++		arena: arena,
++		info:  info,
++	}
++	var mask uint32
++	if info.NumSlots == 32 {
++		mask = 0xffffffff
++	} else {
++		mask = (uint32(1) << info.NumSlots) - 1
++	}
++	d.freeMask.Store(mask)
++	return d, nil
++}
++
++func (d *fpgaArenaDevice) Close() error {
++	if d == nil {
++		return nil
++	}
++	d.closeMu.Lock()
++	defer d.closeMu.Unlock()
++	if d.closed {
++		return nil
++	}
++	d.closed = true
++	if d.arena != nil {
++		_ = syscall.Munmap(d.arena)
++		d.arena = nil
++	}
++	if d.file != nil {
++		return d.file.Close()
++	}
++	return nil
++}
++
++func (d *fpgaArenaDevice) MagicVer() uint32  { return d.info.MagicVer }
++func (d *fpgaArenaDevice) CryptoCap() uint32 { return d.info.CryptoCap }
++func (d *fpgaArenaDevice) RingWindow() int {
++	if d.info.RingWindow > 0 {
++		return int(d.info.RingWindow)
++	}
++	return FPGARingWindow
++}
++func (d *fpgaArenaDevice) MaxRecordBytes() int {
++	if d.info.MaxRecordBytes > 0 {
++		return int(d.info.MaxRecordBytes)
++	}
++	return FPGAMaxSingleJobData
++}
++
++// TryAcquireSlot claims one 64 KiB cached Arena slot lock-free.
++func (d *fpgaArenaDevice) TryAcquireSlot() (slotOff uint32, slotBuf []byte, ok bool) {
++	if d == nil || len(d.arena) == 0 {
++		return 0, nil, false
++	}
++	for {
++		cur := d.freeMask.Load()
++		if cur == 0 {
++			return 0, nil, false
++		}
++		idx := uint32(bits.TrailingZeros32(cur))
++		bit := uint32(1) << idx
++		if d.freeMask.CompareAndSwap(cur, cur&^bit) {
++			off := idx * d.info.SlotSize
++			end := off + d.info.SlotSize
++			return off, d.arena[off:end], true
++		}
++	}
++}
++
++func (d *fpgaArenaDevice) ReleaseSlot(slotOff uint32) {
++	if d == nil || d.info.SlotSize == 0 {
++		return
++	}
++	idx := slotOff / d.info.SlotSize
++	if idx >= d.info.NumSlots {
++		return
++	}
++	bit := uint32(1) << idx
++	for {
++		cur := d.freeMask.Load()
++		if d.freeMask.CompareAndSwap(cur, cur|bit) {
++			return
++		}
++	}
++}
++
++func (d *fpgaArenaDevice) RefreshTelemetry() (txFrames, rxFrames uint64) {
++	if d == nil {
++		return 0, 0
++	}
++	var info fpgaKernelInfo
++	if _, _, errno := syscall.Syscall(
++		syscall.SYS_IOCTL,
++		d.fd,
++		fpgaIocGetInfo,
++		uintptr(unsafe.Pointer(&info)),
++	); errno != 0 {
++		return 0, 0
++	}
++	return info.TXFrames, info.RXFrames
++}
++
++func (d *fpgaArenaDevice) CtrlRead(addr uint16) (uint32, error) {
++	req := fpgaKernelCtrlReq{Addr: addr, Write: 0}
++	for {
++		_, _, errno := syscall.Syscall(
++			syscall.SYS_IOCTL,
++			d.fd,
++			fpgaIocCtrlOp,
++			uintptr(unsafe.Pointer(&req)),
++		)
++		if errno == syscall.EINTR {
++			continue
++		}
++		if errno != 0 {
++			return 0, errno
++		}
++		return req.Val, nil
++	}
++}
++
++func (d *fpgaArenaDevice) CtrlWrite(addr uint16, val uint32) error {
++	req := fpgaKernelCtrlReq{Addr: addr, Write: 1, Val: val}
++	for {
++		_, _, errno := syscall.Syscall(
++			syscall.SYS_IOCTL,
++			d.fd,
++			fpgaIocCtrlOp,
++			uintptr(unsafe.Pointer(&req)),
++		)
++		if errno == syscall.EINTR {
++			continue
++		}
++		if errno != 0 {
++			return errno
++		}
++		return nil
++	}
++}
++
++func (d *fpgaArenaDevice) SetKey(slot uint16, alg uint8, valid bool, key []byte) error {
++	var req fpgaKernelKeyReq
++	req.Slot = slot
++	req.Alg = alg
++	if valid {
++		req.Valid = 1
++		copy(req.Key[:], key)
++	}
++	for {
++		_, _, errno := syscall.Syscall(
++			syscall.SYS_IOCTL,
++			d.fd,
++			fpgaIocKeyOp,
++			uintptr(unsafe.Pointer(&req)),
++		)
++		if errno == syscall.EINTR {
++			continue
++		}
++		clear(req.Key[:])
++		if errno != 0 {
++			return errno
++		}
++		return nil
++	}
++}
++
++func (d *fpgaArenaDevice) SubmitDescs(descs []fpgaKernelJobDesc) error {
++	if len(descs) == 0 {
++		return nil
++	}
++	if d.submitHook != nil {
++		return d.submitHook(descs)
++	}
++	breq := fpgaKernelBatchReq{
++		JobsPtr: uint64(uintptr(unsafe.Pointer(&descs[0]))),
++		NumJobs: uint32(len(descs)),
++	}
++	for {
++		_, _, errno := syscall.Syscall(
++			syscall.SYS_IOCTL,
++			d.fd,
++			fpgaIocSubmitBatch,
++			uintptr(unsafe.Pointer(&breq)),
++		)
++		runtime.KeepAlive(descs)
++		if errno == syscall.EINTR {
++			continue
++		}
++		if errno != 0 {
++			return errno
++		}
++		return nil
++	}
++}
++
++
++func (d *fpgaArenaDevice) SubmitDescsAsync(descs []fpgaKernelJobDesc) (uint32, bool, error) {
++	if len(descs) == 0 {
++		return 0, false, nil
++	}
++	if d.submitAsyncHook != nil && len(descs) <= 32 {
++		c, err := d.submitAsyncHook(descs)
++		return c, err == nil, err
++	}
++	if d.submitHook != nil || len(descs) > 32 {
++		return 0, false, d.SubmitDescs(descs)
++	}
++	req := fpgaKernelAsyncReq{
++		JobsPtr: uint64(uintptr(unsafe.Pointer(&descs[0]))),
++		NumJobs: uint32(len(descs)),
++	}
++	for {
++		_, _, errno := syscall.Syscall(
++			syscall.SYS_IOCTL,
++			d.fd,
++			fpgaIocSubmitAsync,
++			uintptr(unsafe.Pointer(&req)),
++		)
++		runtime.KeepAlive(descs)
++		if errno == syscall.EINTR {
++			continue
++		}
++		if errno == 0 {
++			return req.Cookie, true, nil
++		}
++		if errno == syscall.ENOTTY || errno == syscall.EAGAIN || errno == syscall.EINVAL {
++			return 0, false, d.SubmitDescs(descs)
++		}
++		return 0, false, errno
++	}
++}
++
++func (d *fpgaArenaDevice) ReapDescsAsync(cookie uint32, descs []fpgaKernelJobDesc) error {
++	if d.reapHook != nil {
++		return d.reapHook(cookie, descs)
++	}
++	var ptr uint64
++	if len(descs) > 0 {
++		ptr = uint64(uintptr(unsafe.Pointer(&descs[0])))
++	}
++	req := fpgaKernelAsyncReq{
++		JobsPtr: ptr,
++		NumJobs: uint32(len(descs)),
++		Cookie:  cookie,
++	}
++	for {
++		_, _, errno := syscall.Syscall(
++			syscall.SYS_IOCTL,
++			d.fd,
++			fpgaIocReap,
++			uintptr(unsafe.Pointer(&req)),
++		)
++		runtime.KeepAlive(descs)
++		if errno == syscall.EINTR {
++			continue
++		}
++		if errno != 0 {
++			return errno
++		}
++		return nil
++	}
++}
+diff --git a/third_party/go-zx279133-sec/fpga_arena_other.go b/third_party/go-zx279133-sec/fpga_arena_other.go
+new file mode 100644
+index 0000000..4d11f20
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_arena_other.go
+@@ -0,0 +1,37 @@
++//go:build !linux
++
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++type fpgaArenaDevice struct{}
++
++func openFPGAArenaDevice() (*fpgaArenaDevice, error)                        { return nil, ErrUnavailable }
++func (d *fpgaArenaDevice) Close() error                                     { return nil }
++func (d *fpgaArenaDevice) MagicVer() uint32                                 { return 0 }
++func (d *fpgaArenaDevice) CryptoCap() uint32                                { return 0 }
++func (d *fpgaArenaDevice) MaxRecordBytes() int                              { return FPGAMaxSingleJobData }
++func (d *fpgaArenaDevice) RingWindow() int                                  { return FPGARingWindow }
++func (d *fpgaArenaDevice) TryAcquireSlot() (uint32, []byte, bool)           { return 0, nil, false }
++func (d *fpgaArenaDevice) ReleaseSlot(_ uint32)                             {}
++func (d *fpgaArenaDevice) RefreshTelemetry() (uint64, uint64)               { return 0, 0 }
++func (d *fpgaArenaDevice) CtrlRead(_ uint16) (uint32, error)                { return 0, ErrUnavailable }
++func (d *fpgaArenaDevice) CtrlWrite(_ uint16, _ uint32) error               { return ErrUnavailable }
++func (d *fpgaArenaDevice) SetKey(_ uint16, _ uint8, _ bool, _ []byte) error { return ErrUnavailable }
++func (d *fpgaArenaDevice) SubmitDescs(_ []fpgaKernelJobDesc) error          { return ErrUnavailable }
++func (d *fpgaArenaDevice) SubmitDescsAsync(_ []fpgaKernelJobDesc) (uint32, bool, error) { return 0, false, ErrUnavailable }
++func (d *fpgaArenaDevice) ReapDescsAsync(_ uint32, _ []fpgaKernelJobDesc) error { return ErrUnavailable }
++
++type fpgaKernelJobDesc struct {
++	AADOff   uint32
++	InOff    uint32
++	OutOff   uint32
++	KeyID    uint16
++	AADLen   uint16
++	DataLen  uint16
++	Alg      uint8
++	Decrypt  uint8
++	Nonce    [12]byte
++	Tag      [16]byte
++	Status   uint8
++	Reserved [7]byte
++}
+diff --git a/third_party/go-zx279133-sec/fpga_chacha_sw.go b/third_party/go-zx279133-sec/fpga_chacha_sw.go
+new file mode 100644
+index 0000000..b5c725a
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_chacha_sw.go
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"crypto/cipher"
++	"crypto/subtle"
++	"encoding/binary"
++	"math/bits"
++)
++
++// swChaCha20Poly1305 implements RFC 8439 ChaCha20-Poly1305 using pure Go stdlib
++// so zte/zx279133sec keeps zero external module dependencies while still accepting
++// assembly-accelerated golang.org/x/crypto/chacha20poly1305 from callers.
++type swChaCha20Poly1305 struct {
++	key [32]byte
++}
++
++// NewSoftwareChaCha20Poly1305 returns a pure-stdlib RFC 8439 ChaCha20-Poly1305 AEAD.
++func NewSoftwareChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
++	if len(key) != 32 {
++		return nil, ErrInvalidArg
++	}
++	c := &swChaCha20Poly1305{}
++	copy(c.key[:], key)
++	return c, nil
++}
++
++func (*swChaCha20Poly1305) NonceSize() int { return 12 }
++func (*swChaCha20Poly1305) Overhead() int  { return 16 }
++
++func chacha20QuarterRound(s *[16]uint32, a, b, c, d int) {
++	s[a] += s[b]
++	s[d] = bits.RotateLeft32(s[d]^s[a], 16)
++	s[c] += s[d]
++	s[b] = bits.RotateLeft32(s[b]^s[c], 12)
++	s[a] += s[b]
++	s[d] = bits.RotateLeft32(s[d]^s[a], 8)
++	s[c] += s[d]
++	s[b] = bits.RotateLeft32(s[b]^s[c], 7)
++}
++
++func chacha20Block(key *[32]byte, counter uint32, nonce []byte, out *[64]byte) {
++	var init [16]uint32
++	init[0] = 0x61707865
++	init[1] = 0x3320646e
++	init[2] = 0x79622d32
++	init[3] = 0x6b206574
++	for i := 0; i < 8; i++ {
++		init[4+i] = binary.LittleEndian.Uint32(key[i*4:])
++	}
++	init[12] = counter
++	init[13] = binary.LittleEndian.Uint32(nonce[0:4])
++	init[14] = binary.LittleEndian.Uint32(nonce[4:8])
++	init[15] = binary.LittleEndian.Uint32(nonce[8:12])
++
++	w := init
++	for i := 0; i < 10; i++ {
++		chacha20QuarterRound(&w, 0, 4, 8, 12)
++		chacha20QuarterRound(&w, 1, 5, 9, 13)
++		chacha20QuarterRound(&w, 2, 6, 10, 14)
++		chacha20QuarterRound(&w, 3, 7, 11, 15)
++		chacha20QuarterRound(&w, 0, 5, 10, 15)
++		chacha20QuarterRound(&w, 1, 6, 11, 12)
++		chacha20QuarterRound(&w, 2, 7, 8, 13)
++		chacha20QuarterRound(&w, 3, 4, 9, 14)
++	}
++	for i := 0; i < 16; i++ {
++		binary.LittleEndian.PutUint32(out[i*4:], w[i]+init[i])
++	}
++}
++
++func chacha20XOR(key *[32]byte, counter uint32, nonce, dst, src []byte) {
++	var block [64]byte
++	for len(src) > 0 {
++		chacha20Block(key, counter, nonce, &block)
++		counter++
++		n := len(src)
++		if n > 64 {
++			n = 64
++		}
++		for i := 0; i < n; i++ {
++			dst[i] = src[i] ^ block[i]
++		}
++		src = src[n:]
++		dst = dst[n:]
++	}
++}
++
++// poly1305Sum computes RFC 8439 Poly1305 using 5x26-bit limbs (64-bit products, zero overflow).
++type poly1305State struct {
++	r0, r1, r2, r3, r4 uint64
++	s1, s2, s3, s4     uint64
++	h0, h1, h2, h3, h4 uint64
++	pad0, pad1         uint64
++}
++
++func newPoly1305State(otk *[32]byte) poly1305State {
++	t0 := binary.LittleEndian.Uint64(otk[0:8]) & 0x0ffffffc0fffffff
++	t1 := binary.LittleEndian.Uint64(otk[8:16]) & 0x0ffffffc0ffffffc
++	r0 := t0 & 0x3ffffff
++	r1 := (t0 >> 26) & 0x3ffffff
++	r2 := ((t0 >> 52) | (t1 << 12)) & 0x3ffffff
++	r3 := (t1 >> 14) & 0x3ffffff
++	r4 := (t1 >> 40) & 0x3ffffff
++	return poly1305State{
++		r0: r0, r1: r1, r2: r2, r3: r3, r4: r4,
++		s1: r1 * 5, s2: r2 * 5, s3: r3 * 5, s4: r4 * 5,
++		pad0: binary.LittleEndian.Uint64(otk[16:24]),
++		pad1: binary.LittleEndian.Uint64(otk[24:32]),
++	}
++}
++
++func (p *poly1305State) blocks(msg []byte) {
++	for len(msg) >= 16 {
++		t0 := binary.LittleEndian.Uint64(msg[0:8])
++		t1 := binary.LittleEndian.Uint64(msg[8:16])
++		p.h0 += t0 & 0x3ffffff
++		p.h1 += (t0 >> 26) & 0x3ffffff
++		p.h2 += ((t0 >> 52) | (t1 << 12)) & 0x3ffffff
++		p.h3 += (t1 >> 14) & 0x3ffffff
++		p.h4 += ((t1 >> 40) & 0x3ffffff) | (1 << 24)
++
++		d0 := p.h0*p.r0 + p.h1*p.s4 + p.h2*p.s3 + p.h3*p.s2 + p.h4*p.s1
++		d1 := p.h0*p.r1 + p.h1*p.r0 + p.h2*p.s4 + p.h3*p.s3 + p.h4*p.s2
++		d2 := p.h0*p.r2 + p.h1*p.r1 + p.h2*p.r0 + p.h3*p.s4 + p.h4*p.s3
++		d3 := p.h0*p.r3 + p.h1*p.r2 + p.h2*p.r1 + p.h3*p.r0 + p.h4*p.s4
++		d4 := p.h0*p.r4 + p.h1*p.r3 + p.h2*p.r2 + p.h3*p.r1 + p.h4*p.r0
++
++		c := d0 >> 26
++		p.h0 = d0 & 0x3ffffff
++		d1 += c
++		c = d1 >> 26
++		p.h1 = d1 & 0x3ffffff
++		d2 += c
++		c = d2 >> 26
++		p.h2 = d2 & 0x3ffffff
++		d3 += c
++		c = d3 >> 26
++		p.h3 = d3 & 0x3ffffff
++		d4 += c
++		c = d4 >> 26
++		p.h4 = d4 & 0x3ffffff
++		p.h0 += c * 5
++		c = p.h0 >> 26
++		p.h0 &= 0x3ffffff
++		p.h1 += c
++
++		msg = msg[16:]
++	}
++}
++
++func (p *poly1305State) updatePadded(data []byte) {
++	full := len(data) &^ 15
++	if full > 0 {
++		p.blocks(data[:full])
++	}
++	if rem := len(data) - full; rem > 0 {
++		var blk [16]byte
++		copy(blk[:], data[full:])
++		p.blocks(blk[:])
++	}
++}
++
++func (p *poly1305State) finalize(out *[16]byte) {
++	c := p.h1 >> 26
++	p.h1 &= 0x3ffffff
++	p.h2 += c
++	c = p.h2 >> 26
++	p.h2 &= 0x3ffffff
++	p.h3 += c
++	c = p.h3 >> 26
++	p.h3 &= 0x3ffffff
++	p.h4 += c
++	c = p.h4 >> 26
++	p.h4 &= 0x3ffffff
++	p.h0 += c * 5
++	c = p.h0 >> 26
++	p.h0 &= 0x3ffffff
++	p.h1 += c
++
++	g0 := p.h0 + 5
++	c = g0 >> 26
++	g0 &= 0x3ffffff
++	g1 := p.h1 + c
++	c = g1 >> 26
++	g1 &= 0x3ffffff
++	g2 := p.h2 + c
++	c = g2 >> 26
++	g2 &= 0x3ffffff
++	g3 := p.h3 + c
++	c = g3 >> 26
++	g3 &= 0x3ffffff
++	g4 := p.h4 + c - (1 << 26)
++
++	mask := (g4 >> 63) - 1
++	p.h0 = (p.h0 & ^mask) | (g0 & mask)
++	p.h1 = (p.h1 & ^mask) | (g1 & mask)
++	p.h2 = (p.h2 & ^mask) | (g2 & mask)
++	p.h3 = (p.h3 & ^mask) | (g3 & mask)
++	p.h4 = (p.h4 & ^mask) | (g4 & mask)
++
++	f0 := (p.h0 | (p.h1 << 26) | (p.h2 << 52))
++	f1 := ((p.h2 >> 12) | (p.h3 << 14) | (p.h4 << 40))
++
++	lo, carry := bits.Add64(f0, p.pad0, 0)
++	hi, _ := bits.Add64(f1, p.pad1, carry)
++	binary.LittleEndian.PutUint64(out[0:8], lo)
++	binary.LittleEndian.PutUint64(out[8:16], hi)
++}
++
++func poly1305AEADTag(key *[32]byte, nonce, aad, ct []byte, tag *[16]byte) {
++	var blk0 [64]byte
++	var otk [32]byte
++	chacha20Block(key, 0, nonce, &blk0)
++	copy(otk[:], blk0[:32])
++	st := newPoly1305State(&otk)
++	st.updatePadded(aad)
++	st.updatePadded(ct)
++	var lens [16]byte
++	binary.LittleEndian.PutUint64(lens[0:8], uint64(len(aad)))
++	binary.LittleEndian.PutUint64(lens[8:16], uint64(len(ct)))
++	st.blocks(lens[:])
++	st.finalize(tag)
++}
++
++func (c *swChaCha20Poly1305) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
++	if len(nonce) != 12 {
++		panic("zx279133sec: bad chacha20poly1305 nonce length")
++	}
++	ret, out := sliceForAppend(dst, len(plaintext)+16)
++	ct := out[:len(plaintext)]
++	chacha20XOR(&c.key, 1, nonce, ct, plaintext)
++	var tag [16]byte
++	poly1305AEADTag(&c.key, nonce, additionalData, ct, &tag)
++	copy(out[len(plaintext):], tag[:])
++	return ret
++}
++
++func (c *swChaCha20Poly1305) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
++	if len(nonce) != 12 {
++		panic("zx279133sec: bad chacha20poly1305 nonce length")
++	}
++	if len(ciphertext) < 16 {
++		return nil, ErrAuthFailed
++	}
++	ctLen := len(ciphertext) - 16
++	ct := ciphertext[:ctLen]
++	var wantTag [16]byte
++	poly1305AEADTag(&c.key, nonce, additionalData, ct, &wantTag)
++	if subtle.ConstantTimeCompare(wantTag[:], ciphertext[ctLen:]) != 1 {
++		return nil, ErrAuthFailed
++	}
++	ret, out := sliceForAppend(dst, ctLen)
++	chacha20XOR(&c.key, 1, nonce, out, ct)
++	return ret, nil
++}
+diff --git a/third_party/go-zx279133-sec/fpga_engine.go b/third_party/go-zx279133-sec/fpga_engine.go
+new file mode 100644
+index 0000000..a30480a
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_engine.go
+@@ -0,0 +1,1195 @@
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"crypto/aes"
++	"crypto/cipher"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++type fpgaShadowSlot struct {
++	inUse  bool
++	alg    uint8
++	keyLen uint8
++	key    [32]byte
++}
++
++type fpgaPendingReq struct {
++	job  FPGAJob
++	done chan error
++}
++
++// FPGAEngine manages Artix-7 XC7A100T Mode B key slots (0..499) and zero-delay
++// micro-batched 0x88B5 packet offload across the 4-slot FPGA ring.
++type FPGAEngine struct {
++	tr        FPGATransport
++	arena     *fpgaArenaDevice
++	magicVer  uint32
++	cryptoCap uint32
++
++	coalMu     sync.Mutex
++	coalQueue  []*fpgaCoalItem
++	coalLeader bool
++	arenaBusy  atomic.Int32
++
++	slotMu    sync.Mutex
++	slots     [FPGAModeBMaxKeySlots]fpgaShadowSlot
++	nextHint  int
++	keyProgMu sync.Mutex
++
++	reqCh       chan *fpgaPendingReq
++	stopCh      chan struct{}
++	stopOnce    sync.Once
++	wg          sync.WaitGroup
++	nextBatchID atomic.Uint32
++
++	consecTimeouts atomic.Uint32
++	cooldownUntil  atomic.Int64
++	needReprobe    atomic.Bool
++	everSentData   atomic.Bool
++}
++
++var (
++	fpgaGlobalMu     sync.Mutex
++	fpgaGlobalEngine *FPGAEngine
++	fpgaProbeFailed  int64 // unix nano of last failed probe (2s retry backoff)
++	fpgaCustomOpener func() (FPGATransport, error)
++
++	fpgaStats struct {
++		activeSlots      atomic.Int64
++		totalAllocated   atomic.Uint64
++		totalReleased    atomic.Uint64
++		slotFullFallback atomic.Uint64
++		keyReprograms    atomic.Uint64
++		txFrames         atomic.Uint64
++		rxFrames         atomic.Uint64
++		coalescedFrames  atomic.Uint64
++		coalescedJobs    atomic.Uint64
++		maxBatchJobs     atomic.Uint64
++		timeouts         atomic.Uint64
++		aesGCM           atomicAlgStats
++		chacha20         atomicAlgStats
++	}
++)
++
++func resetFPGATelemetryCounters() {
++	fpgaStats.totalAllocated.Store(0)
++	fpgaStats.totalReleased.Store(0)
++	fpgaStats.slotFullFallback.Store(0)
++	fpgaStats.keyReprograms.Store(0)
++	fpgaStats.txFrames.Store(0)
++	fpgaStats.rxFrames.Store(0)
++	fpgaStats.coalescedFrames.Store(0)
++	fpgaStats.coalescedJobs.Store(0)
++	fpgaStats.maxBatchJobs.Store(0)
++	fpgaStats.timeouts.Store(0)
++	fpgaStats.aesGCM.reset()
++	fpgaStats.chacha20.reset()
++}
++
++// SetFPGATransportForTest installs a custom/mock FPGATransport (or nil to reset)
++// and returns a cleanup function for unit and race tests.
++func SetFPGATransportForTest(tr FPGATransport) func() {
++	fpgaGlobalMu.Lock()
++	prevEngine := fpgaGlobalEngine
++	fpgaGlobalEngine = nil
++	fpgaProbeFailed = 0
++	if tr != nil {
++		fpgaCustomOpener = func() (FPGATransport, error) { return tr, nil }
++	} else {
++		fpgaCustomOpener = nil
++	}
++	fpgaGlobalMu.Unlock()
++
++	if prevEngine != nil {
++		_ = prevEngine.Close()
++	}
++	fpgaStats.activeSlots.Store(0)
++	resetFPGATelemetryCounters()
++
++	return func() {
++		fpgaGlobalMu.Lock()
++		cur := fpgaGlobalEngine
++		fpgaGlobalEngine = nil
++		fpgaCustomOpener = nil
++		fpgaProbeFailed = 0
++		fpgaGlobalMu.Unlock()
++		if cur != nil {
++			_ = cur.Close()
++		}
++		fpgaStats.activeSlots.Store(0)
++		resetFPGATelemetryCounters()
++	}
++}
++
++func isSupportedFPGAMagicVer(ver uint32) bool {
++	return ver == FPGAMagicVerM3 || ver == FPGAMagicVerM4
++}
++
++// DefaultFPGAEngine probes and returns the singleton Mode B FPGAEngine when
++// enabled by policy and reachable over fpga0 (0x88B6 REG_MAGIC_VER check).
++func DefaultFPGAEngine() (*FPGAEngine, error) {
++	if !FPGAOffloadEnabled() {
++		return nil, ErrUnavailable
++	}
++	fpgaGlobalMu.Lock()
++	defer fpgaGlobalMu.Unlock()
++
++	if fpgaGlobalEngine != nil {
++		return fpgaGlobalEngine, nil
++	}
++	now := time.Now().UnixNano()
++	if fpgaCustomOpener == nil && fpgaProbeFailed > 0 && now-fpgaProbeFailed < int64(2*time.Second) {
++		return nil, ErrUnavailable
++	}
++
++	if fpgaCustomOpener == nil {
++		if arenaDev, aErr := openFPGAArenaDevice(); aErr == nil && arenaDev != nil {
++			eng := &FPGAEngine{
++				arena:     arenaDev,
++				magicVer:  arenaDev.MagicVer(),
++				cryptoCap: arenaDev.CryptoCap(),
++				stopCh:    make(chan struct{}),
++			}
++			fpgaGlobalEngine = eng
++			fpgaProbeFailed = 0
++			return eng, nil
++		}
++	}
++
++	var (
++		tr  FPGATransport
++		err error
++	)
++	if fpgaCustomOpener != nil {
++		tr, err = fpgaCustomOpener()
++	} else {
++		tr, err = openDefaultFPGATransport(resolveFPGAIface(), resolveFPGADstMAC())
++	}
++	if err != nil || tr == nil {
++		fpgaProbeFailed = now
++		return nil, ErrUnavailable
++	}
++
++	ver, vErr := tr.CtrlRead(FPGARegMagicVer)
++	if vErr != nil || !isSupportedFPGAMagicVer(ver) {
++		if fpgaCustomOpener == nil {
++			_ = tr.Close()
++		}
++		fpgaProbeFailed = now
++		return nil, ErrUnavailable
++	}
++	capVal, cErr := tr.CtrlRead(FPGARegCryptoCap)
++	if cErr != nil || capVal == 0 {
++		if fpgaCustomOpener == nil {
++			_ = tr.Close()
++		}
++		fpgaProbeFailed = now
++		return nil, ErrUnavailable
++	}
++
++	eng := &FPGAEngine{
++		tr:        tr,
++		magicVer:  ver,
++		cryptoCap: capVal,
++		reqCh:     make(chan *fpgaPendingReq, 256),
++		stopCh:    make(chan struct{}),
++	}
++	eng.wg.Add(1)
++	go eng.workerLoop()
++	fpgaGlobalEngine = eng
++	fpgaProbeFailed = 0
++	return eng, nil
++}
++
++// FPGAAvailable reports whether the Artix-7 Mode B engine is enabled and online.
++func FPGAAvailable() bool {
++	eng, err := DefaultFPGAEngine()
++	return err == nil && eng != nil
++}
++
++// FPGAChaCha20Available reports whether ChaCha20-Poly1305 hardware offload is active.
++func FPGAChaCha20Available() bool {
++	eng, err := DefaultFPGAEngine()
++	if err != nil || eng == nil {
++		return false
++	}
++	return (eng.cryptoCap & (1 << 2)) != 0
++}
++
++// Close stops the background batch worker and closes the underlying sockets.
++func (e *FPGAEngine) Close() error {
++	if e == nil {
++		return nil
++	}
++	e.stopOnce.Do(func() {
++		close(e.stopCh)
++		e.wg.Wait()
++		if e.arena != nil {
++			_ = e.arena.Close()
++		}
++		if fpgaCustomOpener == nil && e.tr != nil {
++			_ = e.tr.Close()
++		}
++	})
++	return nil
++}
++
++func (e *FPGAEngine) inCooldown() bool {
++	until := e.cooldownUntil.Load()
++	if until == 0 {
++		return false
++	}
++	if time.Now().UnixNano() < until {
++		return true
++	}
++	e.cooldownUntil.CompareAndSwap(until, 0)
++	return false
++}
++
++func (e *FPGAEngine) recordWindowError() {
++	fpgaStats.timeouts.Add(1)
++	e.needReprobe.Store(true)
++	if e.consecTimeouts.Add(1) >= 3 {
++		e.cooldownUntil.Store(time.Now().Add(3 * time.Second).UnixNano())
++	}
++}
++
++func (e *FPGAEngine) recordWindowSuccess(framesSent, totalJobs, maxJobsInFrame int) {
++	e.consecTimeouts.Store(0)
++	e.everSentData.Store(true)
++	fpgaStats.txFrames.Add(uint64(framesSent))
++	fpgaStats.rxFrames.Add(uint64(framesSent))
++	if totalJobs > framesSent {
++		fpgaStats.coalescedFrames.Add(uint64(framesSent))
++		fpgaStats.coalescedJobs.Add(uint64(totalJobs))
++	}
++	for {
++		cur := fpgaStats.maxBatchJobs.Load()
++		if uint64(maxJobsInFrame) <= cur || fpgaStats.maxBatchJobs.CompareAndSwap(cur, uint64(maxJobsInFrame)) {
++			break
++		}
++	}
++}
++
++func (e *FPGAEngine) maxJobDataLen() int {
++	if e != nil && e.arena != nil {
++		return e.arena.MaxRecordBytes()
++	}
++	return FPGAMaxSingleJobData
++}
++
++func (e *FPGAEngine) ctrlRead(addr uint16) (uint32, error) {
++	if e.arena != nil {
++		return e.arena.CtrlRead(addr)
++	}
++	return e.tr.CtrlRead(addr)
++}
++
++func (e *FPGAEngine) ctrlWrite(addr uint16, val uint32) error {
++	if e.arena != nil {
++		return e.arena.CtrlWrite(addr, val)
++	}
++	return e.tr.CtrlWrite(addr, val)
++}
++
++func (e *FPGAEngine) writeKeyEntryHardware(slot uint16, alg uint8, valid bool, key []byte) error {
++	e.keyProgMu.Lock()
++	defer e.keyProgMu.Unlock()
++
++	if e.arena != nil {
++		return e.arena.SetKey(slot, alg, valid, key)
++	}
++
++	var kbuf [32]byte
++	copy(kbuf[:], key)
++	if valid {
++		for i := 0; i < 8; i++ {
++			w := uint32(kbuf[i*4])<<24 |
++				uint32(kbuf[i*4+1])<<16 |
++				uint32(kbuf[i*4+2])<<8 |
++				uint32(kbuf[i*4+3])
++			if err := e.tr.CtrlWrite(FPGARegKeyDataBase+uint16(i*4), w); err != nil {
++				return err
++			}
++		}
++	}
++	meta := uint32(0x80000000) | (uint32(alg&0x7) << 9) | uint32(slot&0x1ff)
++	if valid {
++		meta |= 1 << 12
++	}
++	return e.tr.CtrlWrite(FPGARegKeyMeta, meta)
++}
++
++func (e *FPGAEngine) maybeRecoverAfterReset() error {
++	if !e.needReprobe.Load() {
++		return nil
++	}
++	ver, err := e.ctrlRead(FPGARegMagicVer)
++	if err != nil || !isSupportedFPGAMagicVer(ver) {
++		return ErrUnavailable
++	}
++	rxCnt, err := e.ctrlRead(FPGARegRxDataCount)
++	if err != nil {
++		return err
++	}
++	if e.everSentData.Load() && rxCnt == 0 {
++		type activeEntry struct {
++			slot uint16
++			alg  uint8
++			key  [32]byte
++			klen uint8
++		}
++		var list []activeEntry
++		e.slotMu.Lock()
++		for i := 0; i < FPGAModeBMaxKeySlots; i++ {
++			if e.slots[i].inUse {
++				list = append(list, activeEntry{
++					slot: uint16(i),
++					alg:  e.slots[i].alg,
++					key:  e.slots[i].key,
++					klen: e.slots[i].keyLen,
++				})
++			}
++		}
++		e.slotMu.Unlock()
++		for idx := range list {
++			it := &list[idx]
++			if wErr := e.writeKeyEntryHardware(it.slot, it.alg, true, it.key[:it.klen]); wErr != nil {
++				return wErr
++			}
++		}
++		if len(list) > 0 {
++			fpgaStats.keyReprograms.Add(1)
++		}
++	}
++	e.needReprobe.Store(false)
++	return nil
++}
++
++func (e *FPGAEngine) allocSlot(alg uint8, key []byte) (uint16, error) {
++	if e.inCooldown() {
++		return 0, ErrUnavailable
++	}
++	_ = e.maybeRecoverAfterReset()
++
++	e.slotMu.Lock()
++	chosen := -1
++	for off := 0; off < FPGAModeBMaxKeySlots; off++ {
++		idx := (e.nextHint + off) % FPGAModeBMaxKeySlots
++		if !e.slots[idx].inUse {
++			chosen = idx
++			e.slots[idx].inUse = true
++			e.slots[idx].alg = alg
++			e.slots[idx].keyLen = uint8(len(key))
++			clear(e.slots[idx].key[:])
++			copy(e.slots[idx].key[:], key)
++			e.nextHint = (idx + 1) % FPGAModeBMaxKeySlots
++			break
++		}
++	}
++	e.slotMu.Unlock()
++
++	if chosen < 0 {
++		fpgaStats.slotFullFallback.Add(1)
++		return 0, ErrUnavailable
++	}
++
++	if err := e.writeKeyEntryHardware(uint16(chosen), alg, true, key); err != nil {
++		e.slotMu.Lock()
++		clear(e.slots[chosen].key[:])
++		e.slots[chosen].inUse = false
++		e.slotMu.Unlock()
++		e.recordWindowError()
++		return 0, err
++	}
++
++	fpgaStats.activeSlots.Add(1)
++	fpgaStats.totalAllocated.Add(1)
++	return uint16(chosen), nil
++}
++
++func (e *FPGAEngine) freeSlot(slot uint16) {
++	if int(slot) >= FPGAModeBMaxKeySlots {
++		return
++	}
++	e.slotMu.Lock()
++	if !e.slots[slot].inUse {
++		e.slotMu.Unlock()
++		return
++	}
++	alg := e.slots[slot].alg
++	clear(e.slots[slot].key[:])
++	e.slots[slot].inUse = false
++	e.slotMu.Unlock()
++
++	fpgaStats.activeSlots.Add(-1)
++	fpgaStats.totalReleased.Add(1)
++	if !e.inCooldown() {
++		_ = e.writeKeyEntryHardware(slot, alg, false, nil)
++	}
++}
++
++func (e *FPGAEngine) workerLoop() {
++	defer e.wg.Done()
++
++	var txBufs [FPGARingWindow][FPGAMaxFrameLen]byte
++	var rxBufs [FPGARingWindow][2048]byte
++	var txSlices [FPGARingWindow][]byte
++	var rxSlices [FPGARingWindow][]byte
++	for i := 0; i < FPGARingWindow; i++ {
++		rxSlices[i] = rxBufs[i][:]
++	}
++
++	var frameReqs [FPGARingWindow][]*fpgaPendingReq
++	var frameJobs [FPGARingWindow][]FPGAJob
++	for i := 0; i < FPGARingWindow; i++ {
++		frameReqs[i] = make([]*fpgaPendingReq, 0, FPGAMaxBatchJobs)
++		frameJobs[i] = make([]FPGAJob, 0, FPGAMaxBatchJobs)
++	}
++
++	var carry *fpgaPendingReq
++
++	for {
++		var first *fpgaPendingReq
++		if carry != nil {
++			first = carry
++			carry = nil
++		} else {
++			select {
++			case <-e.stopCh:
++				return
++			case req := <-e.reqCh:
++				first = req
++			}
++		}
++		if first == nil {
++			continue
++		}
++
++		if e.inCooldown() {
++			first.done <- ErrUnavailable
++			continue
++		}
++		if e.needReprobe.Load() {
++			if err := e.maybeRecoverAfterReset(); err != nil {
++				e.recordWindowError()
++				first.done <- err
++				continue
++			}
++		}
++
++		for i := 0; i < FPGARingWindow; i++ {
++			frameReqs[i] = frameReqs[i][:0]
++			frameJobs[i] = frameJobs[i][:0]
++		}
++
++		curFrame := 0
++		curBytes := FPGABatchHeaderLen + fpgaJobWireSize(len(first.job.AAD), len(first.job.Data))
++		frameReqs[0] = append(frameReqs[0], first)
++		frameJobs[0] = append(frameJobs[0], first.job)
++
++	drainLoop:
++		for {
++			select {
++			case nxt := <-e.reqCh:
++				if nxt == nil {
++					break drainLoop
++				}
++				wlen := fpgaJobWireSize(len(nxt.job.AAD), len(nxt.job.Data))
++				if len(frameJobs[curFrame]) < FPGAMaxBatchJobs && curBytes+wlen <= FPGAMaxFrameLen {
++					frameReqs[curFrame] = append(frameReqs[curFrame], nxt)
++					frameJobs[curFrame] = append(frameJobs[curFrame], nxt.job)
++					curBytes += wlen
++				} else if curFrame+1 < FPGARingWindow {
++					curFrame++
++					curBytes = FPGABatchHeaderLen + wlen
++					frameReqs[curFrame] = append(frameReqs[curFrame], nxt)
++					frameJobs[curFrame] = append(frameJobs[curFrame], nxt.job)
++				} else {
++					carry = nxt
++					break drainLoop
++				}
++			default:
++				break drainLoop
++			}
++		}
++
++		win := curFrame + 1
++		totalJobs := 0
++		maxJobs := 0
++		encodeErr := false
++		for f := 0; f < win; f++ {
++			bid := uint16(e.nextBatchID.Add(1))
++			flen, err := EncodeFPGABatchFrame(txBufs[f][:], e.tr.DstMAC(), e.tr.SrcMAC(), bid, frameJobs[f])
++			if err != nil {
++				encodeErr = true
++				break
++			}
++			txSlices[f] = txBufs[f][:flen]
++			totalJobs += len(frameJobs[f])
++			if len(frameJobs[f]) > maxJobs {
++				maxJobs = len(frameJobs[f])
++			}
++		}
++		if encodeErr {
++			for f := 0; f < win; f++ {
++				for _, r := range frameReqs[f] {
++					r.done <- ErrInvalidArg
++				}
++			}
++			continue
++		}
++
++		gotLens, exErr := e.tr.ExchangeBatchWindow(txSlices[:win], rxSlices[:win])
++		if exErr != nil {
++			e.recordWindowError()
++			for f := 0; f < win; f++ {
++				for _, r := range frameReqs[f] {
++					r.done <- exErr
++				}
++			}
++			continue
++		}
++
++		decodeOK := true
++		for f := 0; f < win; f++ {
++			if _, ok := DecodeFPGABatchReply(rxSlices[f][:gotLens[f]], frameJobs[f]); !ok {
++				decodeOK = false
++				break
++			}
++		}
++		if !decodeOK {
++			e.recordWindowError()
++			for f := 0; f < win; f++ {
++				for _, r := range frameReqs[f] {
++					r.done <- ErrUnavailable
++				}
++			}
++			continue
++		}
++
++		e.recordWindowSuccess(win, totalJobs, maxJobs)
++		for f := 0; f < win; f++ {
++			for jIdx, r := range frameReqs[f] {
++				r.job.Status = frameJobs[f][jIdx].Status
++				r.job.OutTag = frameJobs[f][jIdx].OutTag
++				r.done <- nil
++			}
++		}
++	}
++}
++
++// SubmitJobs executes a slice of Mode B AEAD jobs directly across the 4-frame FPGA ring.
++func (e *FPGAEngine) SubmitJobs(jobs []FPGAJob) error {
++	if e == nil || len(jobs) == 0 {
++		return ErrInvalidArg
++	}
++	if e.inCooldown() {
++		return ErrUnavailable
++	}
++	if e.needReprobe.Load() {
++		if err := e.maybeRecoverAfterReset(); err != nil {
++			e.recordWindowError()
++			return err
++		}
++	}
++	if e.arena != nil {
++		return e.submitJobsViaArena(jobs)
++	}
++
++	var txBufs [FPGARingWindow][FPGAMaxFrameLen]byte
++	var rxBufs [FPGARingWindow][2048]byte
++	var txSlices [FPGARingWindow][]byte
++	var rxSlices [FPGARingWindow][]byte
++	for i := 0; i < FPGARingWindow; i++ {
++		rxSlices[i] = rxBufs[i][:]
++	}
++
++	idx := 0
++	for idx < len(jobs) {
++		var winSlices [FPGARingWindow][]FPGAJob
++		win := 0
++		totalJobs := 0
++		maxJobs := 0
++
++		for win < FPGARingWindow && idx < len(jobs) {
++			start := idx
++			curBytes := FPGABatchHeaderLen
++			for idx < len(jobs) && (idx-start) < FPGAMaxBatchJobs {
++				wlen := fpgaJobWireSize(len(jobs[idx].AAD), len(jobs[idx].Data))
++				if wlen+FPGABatchHeaderLen > FPGAMaxFrameLen {
++					return ErrInvalidArg
++				}
++				if curBytes+wlen > FPGAMaxFrameLen {
++					break
++				}
++				curBytes += wlen
++				idx++
++			}
++			winSlices[win] = jobs[start:idx]
++			bid := uint16(e.nextBatchID.Add(1))
++			flen, err := EncodeFPGABatchFrame(txBufs[win][:], e.tr.DstMAC(), e.tr.SrcMAC(), bid, winSlices[win])
++			if err != nil {
++				return err
++			}
++			txSlices[win] = txBufs[win][:flen]
++			cnt := len(winSlices[win])
++			totalJobs += cnt
++			if cnt > maxJobs {
++				maxJobs = cnt
++			}
++			win++
++		}
++
++		gotLens, err := e.tr.ExchangeBatchWindow(txSlices[:win], rxSlices[:win])
++		if err != nil {
++			e.recordWindowError()
++			return err
++		}
++		for f := 0; f < win; f++ {
++			if _, ok := DecodeFPGABatchReply(rxSlices[f][:gotLens[f]], winSlices[f]); !ok {
++				e.recordWindowError()
++				return ErrUnavailable
++			}
++		}
++		e.recordWindowSuccess(win, totalJobs, maxJobs)
++	}
++	return nil
++}
++
++// SnapshotFPGATelemetry returns a JSON-serializable snapshot of Mode B state and counters.
++func SnapshotFPGATelemetry() FPGATelemetrySnapshot {
++	policy := string(ResolveFPGAPolicy())
++	iface := resolveFPGAIface()
++	snap := FPGATelemetrySnapshot{
++		Policy:           policy,
++		Iface:            iface,
++		ActiveSlots:      fpgaStats.activeSlots.Load(),
++		MaxSlots:         FPGAModeBMaxKeySlots,
++		TotalAllocated:   fpgaStats.totalAllocated.Load(),
++		TotalReleased:    fpgaStats.totalReleased.Load(),
++		SlotFullFallback: fpgaStats.slotFullFallback.Load(),
++		KeyReprograms:    fpgaStats.keyReprograms.Load(),
++		TXFrames:         fpgaStats.txFrames.Load(),
++		RXFrames:         fpgaStats.rxFrames.Load(),
++		CoalescedFrames:  fpgaStats.coalescedFrames.Load(),
++		CoalescedJobs:    fpgaStats.coalescedJobs.Load(),
++		MaxBatchJobs:     fpgaStats.maxBatchJobs.Load(),
++		Timeouts:         fpgaStats.timeouts.Load(),
++		AESGCM:           fpgaStats.aesGCM.snapshot(),
++		ChaCha20Poly1305: fpgaStats.chacha20.snapshot(),
++	}
++	fpgaGlobalMu.Lock()
++	eng := fpgaGlobalEngine
++	fpgaGlobalMu.Unlock()
++	if eng != nil {
++		snap.Available = true
++		snap.InCooldown = eng.inCooldown()
++		if eng.arena != nil {
++			snap.Iface = "/dev/zte-fpga-crypto"
++			kTx, kRx := eng.arena.RefreshTelemetry()
++			if kTx > snap.TXFrames {
++				snap.TXFrames = kTx
++			}
++			if kRx > snap.RXFrames {
++				snap.RXFrames = kRx
++			}
++		} else if eng.tr != nil {
++			snap.Iface = eng.tr.Iface()
++		}
++		snap.MagicVerHex = fmt.Sprintf("0x%08x", eng.magicVer)
++		snap.CryptoCapHex = fmt.Sprintf("0x%08x", eng.cryptoCap)
++	}
++	return snap
++}
++
++// fpgaAEAD implements cipher.AEAD + io.Closer + ArenaBatchAEAD over an Artix-7 Mode B key slot.
++type fpgaAEAD struct {
++	eng      *FPGAEngine
++	slot     uint16
++	alg      uint8
++	minBytes int
++	fallback cipher.AEAD // BTTL SEC hardware AEAD (for >1840B AES-GCM) or software AEAD
++	soft     cipher.AEAD // zero-syscall software AEAD for <128B headers
++	closed   atomic.Bool
++}
++
++// NewFPGAAESGCM allocates a Mode B AES-128-GCM or AES-256-GCM hardware AEAD slot.
++// oversizeFallback (optional, e.g. BTTL SEC AEAD) handles >1840B records in DMA hardware.
++func NewFPGAAESGCM(key []byte, oversizeFallback cipher.AEAD) (cipher.AEAD, bool, error) {
++	var alg uint8
++	switch len(key) {
++	case 16:
++		alg = FPGAAlgAES128GCM
++	case 32:
++		alg = FPGAAlgAES256GCM
++	default:
++		blk, err := aes.NewCipher(key)
++		if err != nil {
++			return nil, false, err
++		}
++		sw, err := cipher.NewGCM(blk)
++		return sw, false, err
++	}
++
++	blk, err := aes.NewCipher(key)
++	if err != nil {
++		return nil, false, err
++	}
++	soft, err := cipher.NewGCM(blk)
++	if err != nil {
++		return nil, false, err
++	}
++	fb := oversizeFallback
++	if fb == nil {
++		fb = soft
++	}
++
++	eng, err := DefaultFPGAEngine()
++	if err != nil || eng == nil {
++		return fb, false, nil
++	}
++	slot, err := eng.allocSlot(alg, key)
++	if err != nil {
++		return fb, false, nil
++	}
++	return &fpgaAEAD{
++		eng:      eng,
++		slot:     slot,
++		alg:      alg,
++		minBytes: FPGADefaultMinBytes,
++		fallback: fb,
++		soft:     soft,
++	}, true, nil
++}
++
++// NewFPGAChaCha20Poly1305 allocates a Mode B ChaCha20-Poly1305 hardware AEAD slot.
++func NewFPGAChaCha20Poly1305(key []byte, softFallback cipher.AEAD) (cipher.AEAD, bool, error) {
++	if len(key) != 32 {
++		return nil, false, ErrInvalidArg
++	}
++	soft := softFallback
++	if soft == nil {
++		var err error
++		soft, err = NewSoftwareChaCha20Poly1305(key)
++		if err != nil {
++			return nil, false, err
++		}
++	}
++	eng, err := DefaultFPGAEngine()
++	if err != nil || eng == nil || (eng.cryptoCap&(1<<2)) == 0 {
++		return soft, false, nil
++	}
++	slot, err := eng.allocSlot(FPGAAlgChaCha20Poly1305, key)
++	if err != nil {
++		return soft, false, nil
++	}
++	return &fpgaAEAD{
++		eng:      eng,
++		slot:     slot,
++		alg:      FPGAAlgChaCha20Poly1305,
++		minBytes: FPGADefaultMinBytes,
++		fallback: soft,
++		soft:     soft,
++	}, true, nil
++}
++
++// NewChaCha20Poly1305 creates an FPGA-offloaded ChaCha20-Poly1305 AEAD when available,
++// or falls back transparently to pure-Go RFC 8439 ChaCha20-Poly1305.
++func NewChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
++	a, _, err := NewFPGAChaCha20Poly1305(key, nil)
++	return a, err
++}
++
++func (a *fpgaAEAD) NonceSize() int { return 12 }
++func (a *fpgaAEAD) Overhead() int  { return 16 }
++
++func (a *fpgaAEAD) statsBucket() *atomicAlgStats {
++	if a.alg == FPGAAlgChaCha20Poly1305 {
++		return &fpgaStats.chacha20
++	}
++	return &fpgaStats.aesGCM
++}
++
++func (a *fpgaAEAD) Close() error {
++	if a == nil || !a.closed.CompareAndSwap(false, true) {
++		return nil
++	}
++	if a.eng != nil {
++		a.eng.freeSlot(a.slot)
++	}
++	if a.fallback != nil && a.fallback != a.soft {
++		CloseAEAD(a.fallback)
++	}
++	return nil
++}
++
++func (a *fpgaAEAD) canOffload(aadLen, dataLen int) (bool, FallbackReason) {
++	if a.closed.Load() {
++		return false, FallbackClosed
++	}
++	if a.eng == nil || a.eng.inCooldown() {
++		return false, FallbackIOCTLErr
++	}
++	if a.eng.arena != nil {
++		// Adaptive small-packet fast-bypass: <64B always runs inline; 64..255B runs inline
++		// when FPGA queue is idle (~1.2us zero-syscall), or coalesces into HW under burst load!
++		if dataLen < fpgaArenaMinHWBytes ||
++			(dataLen < fpgaArenaSmallBypassBytes && a.eng.arenaBusy.Load() == 0) {
++			return false, FallbackShortPayload
++		}
++		maxD := a.eng.maxJobDataLen()
++		if aadLen > 1800 || dataLen > maxD || aadLen+dataLen > 65535 {
++			return false, FallbackOversize
++		}
++		return true, FallbackNone
++	}
++	if dataLen < a.minBytes {
++		return false, FallbackShortPayload
++	}
++	if dataLen > FPGAMaxSingleJobData || aadLen+dataLen > FPGAMaxSingleJobTotal {
++		return false, FallbackOversize
++	}
++	return true, FallbackNone
++}
++
++func (a *fpgaAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
++	if len(nonce) != 12 {
++		panic("zx279133sec: bad AEAD nonce length")
++	}
++	pLen := len(plaintext)
++	ok, reason := a.canOffload(len(additionalData), pLen)
++	if !ok {
++		a.statsBucket().tx.recordSW(pLen, reason)
++		if reason == FallbackShortPayload {
++			return a.soft.Seal(dst, nonce, plaintext, additionalData)
++		}
++		return a.fallback.Seal(dst, nonce, plaintext, additionalData)
++	}
++
++	ret, out := sliceForAppend(dst, pLen+FPGATagLen)
++	if inexactOverlap(out, plaintext) {
++		panic("zx279133sec: invalid buffer overlap")
++	}
++	// Copy input plaintext before overwriting out when Seal is called in-place (dst == plaintext[:0]).
++	inData := plaintext
++	if pLen > 0 && &out[0] == &plaintext[0] {
++		cp := make([]byte, pLen)
++		copy(cp, plaintext)
++		inData = cp
++	}
++
++	if a.eng.arena != nil {
++		jb := FPGAJob{
++			KeyID:   a.slot,
++			Alg:     a.alg,
++			Decrypt: false,
++			AAD:     additionalData,
++			Data:    inData,
++			OutData: out[:pLen],
++		}
++		copy(jb.Nonce[:], nonce)
++		if err := a.eng.submitArenaCoalesced(&jb); err == nil && jb.Status == 0 {
++			copy(out[pLen:], jb.OutTag[:])
++			a.statsBucket().tx.recordHW(pLen)
++			return ret
++		}
++		a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
++		return a.fallback.Seal(dst, nonce, inData, additionalData)
++	}
++
++	req := &fpgaPendingReq{
++		job: FPGAJob{
++			KeyID:   a.slot,
++			Alg:     a.alg,
++			Decrypt: false,
++			AAD:     additionalData,
++			Data:    inData,
++			OutData: out[:pLen],
++		},
++		done: make(chan error, 1),
++	}
++	copy(req.job.Nonce[:], nonce)
++
++	select {
++	case a.eng.reqCh <- req:
++		if err := <-req.done; err == nil && req.job.Status == 0 {
++			copy(out[pLen:], req.job.OutTag[:])
++			a.statsBucket().tx.recordHW(pLen)
++			return ret
++		}
++		a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
++		return a.fallback.Seal(dst, nonce, inData, additionalData)
++	default:
++		a.statsBucket().tx.recordSW(pLen, FallbackSlotBusy)
++		return a.fallback.Seal(dst, nonce, inData, additionalData)
++	}
++}
++
++func (a *fpgaAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
++	if len(nonce) != 12 {
++		panic("zx279133sec: bad AEAD nonce length")
++	}
++	if len(ciphertext) < FPGATagLen {
++		return nil, ErrAuthFailed
++	}
++	pLen := len(ciphertext) - FPGATagLen
++	ok, reason := a.canOffload(len(additionalData), pLen)
++	if !ok {
++		a.statsBucket().rx.recordSW(pLen, reason)
++		if reason == FallbackShortPayload {
++			return a.soft.Open(dst, nonce, ciphertext, additionalData)
++		}
++		return a.fallback.Open(dst, nonce, ciphertext, additionalData)
++	}
++
++	ret, out := sliceForAppend(dst, pLen)
++	if pLen > 0 && inexactOverlap(out, ciphertext) {
++		panic("zx279133sec: invalid buffer overlap")
++	}
++	ctData := ciphertext[:pLen]
++	if pLen > 0 && &out[0] == &ciphertext[0] {
++		cp := make([]byte, pLen)
++		copy(cp, ctData)
++		ctData = cp
++	}
++
++	if a.eng.arena != nil {
++		jb := FPGAJob{
++			KeyID:   a.slot,
++			Alg:     a.alg,
++			Decrypt: true,
++			AAD:     additionalData,
++			Data:    ctData,
++			OutData: out,
++		}
++		copy(jb.Nonce[:], nonce)
++		copy(jb.Tag[:], ciphertext[pLen:])
++		err := a.eng.submitArenaCoalesced(&jb)
++		if err == nil {
++			if jb.Status != 0 {
++				clear(out)
++				return nil, ErrAuthFailed
++			}
++			a.statsBucket().rx.recordHW(pLen)
++			return ret, nil
++		}
++		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
++		if len(ctData) == pLen && &ctData[0] != &ciphertext[0] {
++			full := make([]byte, len(ciphertext))
++			copy(full, ctData)
++			copy(full[pLen:], jb.Tag[:])
++			return a.fallback.Open(dst, nonce, full, additionalData)
++		}
++		return a.fallback.Open(dst, nonce, ciphertext, additionalData)
++	}
++
++	req := &fpgaPendingReq{
++		job: FPGAJob{
++			KeyID:   a.slot,
++			Alg:     a.alg,
++			Decrypt: true,
++			AAD:     additionalData,
++			Data:    ctData,
++			OutData: out,
++		},
++		done: make(chan error, 1),
++	}
++	copy(req.job.Nonce[:], nonce)
++	copy(req.job.Tag[:], ciphertext[pLen:])
++
++	select {
++	case a.eng.reqCh <- req:
++		err := <-req.done
++		if err == nil {
++			if req.job.Status != 0 {
++				clear(out)
++				return nil, ErrAuthFailed
++			}
++			a.statsBucket().rx.recordHW(pLen)
++			return ret, nil
++		}
++		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
++		if len(ctData) == pLen && &ctData[0] != &ciphertext[0] {
++			full := make([]byte, len(ciphertext))
++			copy(full, ctData)
++			copy(full[pLen:], req.job.Tag[:])
++			return a.fallback.Open(dst, nonce, full, additionalData)
++		}
++		return a.fallback.Open(dst, nonce, ciphertext, additionalData)
++	default:
++		a.statsBucket().rx.recordSW(pLen, FallbackSlotBusy)
++		return a.fallback.Open(dst, nonce, ciphertext, additionalData)
++	}
++}
++
++func (a *fpgaAEAD) SealArenaBatch(items []AEADBatchItem) error {
++	if len(items) == 0 {
++		return nil
++	}
++	if a.closed.Load() || a.eng == nil || a.eng.inCooldown() {
++		return sealBatchSoftware(a.fallback, items, FallbackClosed, false)
++	}
++
++	jobs := make([]FPGAJob, 0, len(items))
++	jobItemIdx := make([]int, 0, len(items))
++	for i := range items {
++		it := &items[i]
++		if len(it.Nonce) != 12 {
++			return ErrInvalidArg
++		}
++		pLen := len(it.Plaintext)
++		out := ensureBatchOutSlice(it.Dst, pLen+FPGATagLen)
++		if inexactOverlap(out, it.Plaintext) {
++			return ErrInvalidArg
++		}
++		if pLen < 32 || pLen > a.eng.maxJobDataLen() || len(it.AAD) > 1800 || (a.eng.arena == nil && len(it.AAD)+pLen > FPGAMaxSingleJobTotal) {
++			it.Dst = a.fallback.Seal(out[:0], it.Nonce, it.Plaintext, it.AAD)
++			reason := FallbackShortPayload
++			if pLen > a.eng.maxJobDataLen() {
++				reason = FallbackOversize
++			}
++			a.statsBucket().tx.recordSW(pLen, reason)
++			continue
++		}
++		inData := it.Plaintext
++		if pLen > 0 && &out[0] == &it.Plaintext[0] {
++			cp := make([]byte, pLen)
++			copy(cp, it.Plaintext)
++			inData = cp
++		}
++		it.Dst = out
++		var jb FPGAJob
++		jb.KeyID = a.slot
++		jb.Alg = a.alg
++		jb.Decrypt = false
++		copy(jb.Nonce[:], it.Nonce)
++		jb.AAD = it.AAD
++		jb.Data = inData
++		jb.OutData = out[:pLen]
++		jobs = append(jobs, jb)
++		jobItemIdx = append(jobItemIdx, i)
++	}
++	if len(jobs) == 0 {
++		return nil
++	}
++	if err := a.eng.SubmitJobs(jobs); err != nil {
++		for k, idx := range jobItemIdx {
++			it := &items[idx]
++			it.Dst = a.fallback.Seal(it.Dst[:0], it.Nonce, jobs[k].Data, it.AAD)
++			a.statsBucket().tx.recordSW(len(jobs[k].Data), FallbackIOCTLErr)
++		}
++		return nil
++	}
++	for k, idx := range jobItemIdx {
++		it := &items[idx]
++		pLen := len(jobs[k].Data)
++		copy(it.Dst[pLen:], jobs[k].OutTag[:])
++		a.statsBucket().tx.recordHW(pLen)
++	}
++	return nil
++}
++
++func (a *fpgaAEAD) OpenArenaBatch(items []AEADBatchItem) error {
++	if len(items) == 0 {
++		return nil
++	}
++	if a.closed.Load() || a.eng == nil || a.eng.inCooldown() {
++		return openBatchSoftware(a.fallback, items, FallbackClosed, false)
++	}
++
++	jobs := make([]FPGAJob, 0, len(items))
++	jobItemIdx := make([]int, 0, len(items))
++	for i := range items {
++		it := &items[i]
++		if len(it.Nonce) != 12 {
++			return ErrInvalidArg
++		}
++		if len(it.Ciphertext) < FPGATagLen {
++			return ErrAuthFailed
++		}
++		pLen := len(it.Ciphertext) - FPGATagLen
++		out := ensureBatchOutSlice(it.Dst, pLen)
++		if pLen > 0 && inexactOverlap(out, it.Ciphertext) {
++			return ErrInvalidArg
++		}
++		if pLen < 32 || pLen > a.eng.maxJobDataLen() || len(it.AAD) > 1800 || (a.eng.arena == nil && len(it.AAD)+pLen > FPGAMaxSingleJobTotal) {
++			res, err := a.fallback.Open(out[:0], it.Nonce, it.Ciphertext, it.AAD)
++			if err != nil {
++				return ErrAuthFailed
++			}
++			it.Dst = res
++			reason := FallbackShortPayload
++			if pLen > a.eng.maxJobDataLen() {
++				reason = FallbackOversize
++			}
++			a.statsBucket().rx.recordSW(pLen, reason)
++			continue
++		}
++		ctData := it.Ciphertext[:pLen]
++		if pLen > 0 && &out[0] == &it.Ciphertext[0] {
++			cp := make([]byte, pLen)
++			copy(cp, ctData)
++			ctData = cp
++		}
++		it.Dst = out
++		var jb FPGAJob
++		jb.KeyID = a.slot
++		jb.Alg = a.alg
++		jb.Decrypt = true
++		copy(jb.Nonce[:], it.Nonce)
++		jb.AAD = it.AAD
++		jb.Data = ctData
++		copy(jb.Tag[:], it.Ciphertext[pLen:])
++		jb.OutData = out
++		jobs = append(jobs, jb)
++		jobItemIdx = append(jobItemIdx, i)
++	}
++	if len(jobs) == 0 {
++		return nil
++	}
++	if err := a.eng.SubmitJobs(jobs); err != nil {
++		for k, idx := range jobItemIdx {
++			it := &items[idx]
++			full := make([]byte, len(jobs[k].Data)+FPGATagLen)
++			copy(full, jobs[k].Data)
++			copy(full[len(jobs[k].Data):], jobs[k].Tag[:])
++			res, oErr := a.fallback.Open(it.Dst[:0], it.Nonce, full, it.AAD)
++			if oErr != nil {
++				return ErrAuthFailed
++			}
++			it.Dst = res
++			a.statsBucket().rx.recordSW(len(jobs[k].Data), FallbackIOCTLErr)
++		}
++		return nil
++	}
++	for k := range jobs {
++		if jobs[k].Status != 0 {
++			return ErrAuthFailed
++		}
++		a.statsBucket().rx.recordHW(len(jobs[k].Data))
++	}
++	return nil
++}
++
++func unwrapFPGAAEAD(a cipher.AEAD) *fpgaAEAD {
++	for i := 0; i < 4 && a != nil; i++ {
++		if fpga, ok := a.(*fpgaAEAD); ok {
++			return fpga
++		}
++		if u, ok := a.(interface{ UnwrapAEAD() cipher.AEAD }); ok {
++			next := u.UnwrapAEAD()
++			if next == a {
++				break
++			}
++			a = next
++			continue
++		}
++		break
++	}
++	return nil
++}
+diff --git a/third_party/go-zx279133-sec/fpga_ss_async.go b/third_party/go-zx279133-sec/fpga_ss_async.go
+new file mode 100644
+index 0000000..c607479
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_ss_async.go
+@@ -0,0 +1,719 @@
++//go:build linux
++
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"encoding/binary"
++	"io"
++	"math/bits"
++	"runtime"
++	"syscall"
++	"unsafe"
++)
++
++const fpgaAsyncMaxChunks = 32
++
++func (d *fpgaArenaDevice) FreeSlotCount() int {
++	if d == nil {
++		return 0
++	}
++	return bits.OnesCount32(d.freeMask.Load())
++}
++
++type fpgaAsyncTXSlot struct {
++	slotOff   uint32
++	slotBuf   []byte
++	consumed  int
++	wireBytes int
++	hwCnt     int
++	cookie    uint32
++	isAsync   bool
++	curNonce  [12]byte
++	descs     [fpgaAsyncMaxChunks]fpgaKernelJobDesc
++	tagPos    [fpgaAsyncMaxChunks]int
++	payLens   [fpgaAsyncMaxChunks]int
++}
++
++func stageAsyncTXSlot(fpga *fpgaAEAD, startNonce []byte, maxChunk int, src []byte) (*fpgaAsyncTXSlot, bool, error) {
++	slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
++	if !ok {
++		return nil, false, nil
++	}
++	s := &fpgaAsyncTXSlot{slotOff: slotOff, slotBuf: slotBuf}
++	copy(s.curNonce[:], startNonce)
++
++	maxHW := fpga.eng.maxJobDataLen()
++	if maxChunk <= 0 || maxChunk > 0x3fff {
++		maxChunk = 0x3fff
++	}
++	if maxChunk > maxHW {
++		maxChunk = maxHW
++	}
++	slotCap := len(slotBuf)
++	off := 0
++	rem := src
++	nChunks := 0
++	totalFrags := 0
++	hasOOO := (fpga.eng.arena.CryptoCap() & fpgaCapRing16OOO) != 0
++	txMaxFrags := 32
++	if hasOOO && fpga.eng.arena.submitHook == nil {
++		if maxChunk > 1840 {
++			maxChunk = 1840
++		}
++		txMaxFrags = 16
++	}
++
++	for len(rem) > 0 && nChunks < fpgaAsyncMaxChunks {
++		n := len(rem)
++		if n > maxChunk {
++			n = maxChunk
++		}
++		frags := 1
++		if n > 1840 {
++			frags = 1 + (n-1792+1791)/1792
++		}
++		if hasOOO && nChunks > 0 && totalFrags+frags > txMaxFrags {
++			break
++		}
++		if off+ssHdrLen+n+FPGATagLen > slotCap {
++			break
++		}
++		totalFrags += frags
++		chunk := rem[:n]
++		rem = rem[n:]
++		s.consumed += n
++		nChunks++
++
++		var lenHdr [2]byte
++		binary.BigEndian.PutUint16(lenHdr[:], uint16(n))
++		fpga.soft.Seal(slotBuf[off:off], s.curNonce[:], lenHdr[:], nil)
++		fpga.statsBucket().tx.recordSW(2, FallbackShortPayload)
++		SSIncreaseNonce(s.curNonce[:])
++		off += ssHdrLen
++
++		if n >= fpgaArenaMinHWBytes {
++			copy(slotBuf[off:off+n], chunk)
++			pOff := slotOff + uint32(off)
++			s.descs[s.hwCnt] = fpgaKernelJobDesc{
++				InOff: pOff, OutOff: pOff, KeyID: fpga.slot,
++				DataLen: uint16(n), Alg: fpga.alg, Decrypt: 0, Nonce: s.curNonce,
++			}
++			s.tagPos[s.hwCnt] = off + n
++			s.payLens[s.hwCnt] = n
++			s.hwCnt++
++		} else {
++			fpga.soft.Seal(slotBuf[off:off], s.curNonce[:], chunk, nil)
++			fpga.statsBucket().tx.recordSW(n, FallbackShortPayload)
++		}
++		SSIncreaseNonce(s.curNonce[:])
++		off += n + FPGATagLen
++	}
++	s.wireBytes = off
++	if nChunks == 0 {
++		fpga.eng.arena.ReleaseSlot(slotOff)
++		return nil, false, ErrInvalidArg
++	}
++	if s.hwCnt > 0 {
++		fpga.eng.arenaBusy.Add(1)
++		cookie, isAsync, err := fpga.eng.arena.SubmitDescsAsync(s.descs[:s.hwCnt])
++		if !isAsync {
++			fpga.eng.arenaBusy.Add(-1)
++		}
++		if err != nil {
++			fpga.eng.recordWindowError()
++			fpga.eng.arena.ReleaseSlot(slotOff)
++			return nil, false, err
++		}
++		s.cookie = cookie
++		s.isAsync = isAsync
++	}
++	return s, true, nil
++}
++
++func finishAsyncTXSlot(fpga *fpgaAEAD, s *fpgaAsyncTXSlot) error {
++	if s.hwCnt == 0 {
++		return nil
++	}
++	if s.isAsync {
++		err := fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
++		fpga.eng.arenaBusy.Add(-1)
++		s.isAsync = false
++		if err != nil {
++			fpga.eng.recordWindowError()
++			return err
++		}
++	}
++	fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
++	for k := 0; k < s.hwCnt; k++ {
++		if s.descs[k].Status != 0 {
++			return ErrAuthFailed
++		}
++		tp := s.tagPos[k]
++		copy(s.slotBuf[tp:tp+FPGATagLen], s.descs[k].Tag[:])
++		fpga.statsBucket().tx.recordHW(s.payLens[k])
++	}
++	return nil
++}
++
++func cleanupAsyncTXSlot(fpga *fpgaAEAD, s *fpgaAsyncTXSlot) {
++	if s == nil {
++		return
++	}
++	if s.isAsync {
++		_ = fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
++		fpga.eng.arenaBusy.Add(-1)
++		s.isAsync = false
++	}
++	fpga.eng.arena.ReleaseSlot(s.slotOff)
++}
++
++func (w *SSArenaWriter) writeChunksFPGAArenaAsync(fpga *fpgaAEAD, nonce []byte, src []byte, dst io.Writer, dstRaw syscall.RawConn) (int, error) {
++	if fpga.eng == nil || fpga.eng.arena == nil || fpga.eng.inCooldown() {
++		return w.writeChunksSoftware(nonce, src, dst)
++	}
++	written := 0
++	var frames [1][]byte
++	cur, ok, err := stageAsyncTXSlot(fpga, nonce, w.maxChunk, src)
++	if err != nil || !ok {
++		return w.writeChunksSoftware(nonce, src, dst)
++	}
++
++	for cur != nil {
++		remSrc := src[cur.consumed:]
++		var next *fpgaAsyncTXSlot
++		if len(remSrc) > 0 && fpga.eng.arena.FreeSlotCount() >= 4 {
++			if ns, nok, nerr := stageAsyncTXSlot(fpga, cur.curNonce[:], w.maxChunk, remSrc); nerr == nil && nok {
++				next = ns
++			}
++		}
++		if ferr := finishAsyncTXSlot(fpga, cur); ferr != nil {
++			cleanupAsyncTXSlot(fpga, cur)
++			cleanupAsyncTXSlot(fpga, next)
++			n, swErr := w.writeChunksSoftware(nonce, src, dst)
++			return written + n, swErr
++		}
++		released := false
++		curOff := cur.slotOff
++		release := func() {
++			if !released {
++				released = true
++				fpga.eng.arena.ReleaseSlot(curOff)
++			}
++		}
++		copy(nonce, cur.curNonce[:])
++		frames[0] = cur.slotBuf[:cur.wireBytes]
++		if werr := w.writeFramesFromArena(dst, dstRaw, frames[:1], release); werr != nil {
++			release()
++			cleanupAsyncTXSlot(fpga, next)
++			return written, werr
++		}
++		release()
++		written += cur.consumed
++		src = remSrc
++		if next != nil {
++			cur = next
++		} else if len(src) > 0 {
++			ns, nok, nerr := stageAsyncTXSlot(fpga, nonce, w.maxChunk, src)
++			if nerr != nil || !nok {
++				n, swErr := w.writeChunksSoftware(nonce, src, dst)
++				return written + n, swErr
++			}
++			cur = ns
++		} else {
++			cur = nil
++		}
++	}
++	return written, nil
++}
++
++type fpgaAsyncRXSlot struct {
++	fpga    *fpgaAEAD
++	slotOff uint32
++	slotBuf []byte
++	cookie  uint32
++	isAsync bool
++	useSW   bool
++	nChunks int
++	hwCnt   int
++	chunks  [fpgaAsyncMaxChunks]fpgaPlannedSSChunk
++	descs   [fpgaAsyncMaxChunks]fpgaKernelJobDesc
++	descIdx [fpgaAsyncMaxChunks]int
++}
++
++func (r *SSArenaReader) launchAsyncRXSlot(
++	fpga *fpgaAEAD, nonce []byte, maxPlain int, slotOff uint32, slotBuf []byte, total int,
++) (*fpgaAsyncRXSlot, error) {
++	maxHW := fpga.eng.maxJobDataLen()
++	var scanNonce [12]byte
++	copy(scanNonce[:], nonce)
++	pos, hasPend, pendLen := 0, r.hasPendingLen, r.pendingLen
++	finalNonce, finalPos, finalHasPend, finalPendLen := scanNonce, 0, hasPend, pendLen
++
++	s := &fpgaAsyncRXSlot{fpga: fpga, slotOff: slotOff, slotBuf: slotBuf}
++	plannedPlain := 0
++	totalFrags := 0
++	hasOOO := (fpga.eng.arena.CryptoCap() & fpgaCapRing16OOO) != 0
++
++	for s.nChunks < fpgaAsyncMaxChunks {
++		if !hasPend {
++			if total-pos < ssHdrLen {
++				break
++			}
++			var hdrDec [2]byte
++			if _, err := fpga.soft.Open(hdrDec[:0], scanNonce[:], slotBuf[pos:pos+ssHdrLen], nil); err != nil {
++				if s.nChunks == 0 {
++					fpga.eng.arena.ReleaseSlot(slotOff)
++					return nil, ErrAuthFailed
++				}
++				break
++			}
++			pLen := int(binary.BigEndian.Uint16(hdrDec[:]))
++			if pLen > r.maxChunk || pLen > maxHW {
++				if s.nChunks == 0 && pLen > r.maxChunk {
++					fpga.eng.arena.ReleaseSlot(slotOff)
++					return nil, ErrInvalidArg
++				}
++				break
++			}
++			frags := 1
++			if pLen > 1840 {
++				frags = 1 + (pLen-1792+1791)/1792
++			}
++			if hasOOO && s.nChunks > 0 && totalFrags+frags > 32 {
++				break
++			}
++			fpga.statsBucket().rx.recordSW(2, FallbackShortPayload)
++			SSIncreaseNonce(scanNonce[:])
++			pos += ssHdrLen
++			hasPend, pendLen = true, pLen
++			finalNonce, finalPos, finalHasPend, finalPendLen = scanNonce, pos, true, pendLen
++		} else {
++			frags := 1
++			if pendLen > 1840 {
++				frags = 1 + (pendLen-1792+1791)/1792
++			}
++			if hasOOO && s.nChunks > 0 && totalFrags+frags > 32 {
++				break
++			}
++		}
++		need := pendLen + FPGATagLen
++		if total-pos < need || (s.nChunks > 0 && maxPlain-plannedPlain < pendLen) {
++			break
++		}
++		if pendLen > 1840 {
++			totalFrags += 1 + (pendLen-1792+1791)/1792
++		} else {
++			totalFrags++
++		}
++		s.chunks[s.nChunks] = fpgaPlannedSSChunk{pos: pos, pLen: pendLen, nonce: scanNonce}
++		SSIncreaseNonce(scanNonce[:])
++		pos += need
++		plannedPlain += pendLen
++		hasPend = false
++		finalNonce, finalPos, finalHasPend, finalPendLen = scanNonce, pos, false, 0
++		s.nChunks++
++		if plannedPlain >= maxPlain {
++			break
++		}
++	}
++
++	copy(nonce, finalNonce[:])
++	r.hasPendingLen = finalHasPend
++	r.pendingLen = finalPendLen
++	r.saveRxStash(slotBuf[finalPos:total])
++
++	if s.nChunks == 0 {
++		fpga.eng.arena.ReleaseSlot(slotOff)
++		return nil, nil
++	}
++	s.useSW = (s.nChunks == 1 && s.chunks[0].pLen < fpgaArenaSmallBypassBytes && fpga.eng.arenaBusy.Load() == 0)
++	if !s.useSW {
++		for i := 0; i < s.nChunks; i++ {
++			c := &s.chunks[i]
++			if c.pLen == 0 {
++				continue
++			}
++			pOff := slotOff + uint32(c.pos)
++			s.descs[s.hwCnt] = fpgaKernelJobDesc{
++				InOff: pOff, OutOff: pOff, KeyID: fpga.slot,
++				DataLen: uint16(c.pLen), Alg: fpga.alg, Decrypt: 1, Nonce: c.nonce,
++			}
++			copy(s.descs[s.hwCnt].Tag[:], slotBuf[c.pos+c.pLen:c.pos+c.pLen+FPGATagLen])
++			s.descIdx[s.hwCnt] = i
++			s.hwCnt++
++		}
++		if s.hwCnt > 0 {
++			fpga.eng.arenaBusy.Add(1)
++			cookie, isAsync, err := fpga.eng.arena.SubmitDescsAsync(s.descs[:s.hwCnt])
++			if !isAsync {
++				fpga.eng.arenaBusy.Add(-1)
++			}
++			if err != nil {
++				fpga.eng.recordWindowError()
++				s.useSW = true // Ciphertext+tag untouched in slotBuf; SW fallback succeeds cleanly!
++			} else {
++				s.cookie = cookie
++				s.isAsync = isAsync
++			}
++		}
++	}
++	return s, nil
++}
++
++func finishAsyncRXSlot(s *fpgaAsyncRXSlot) ([]byte, error) {
++	fpga := s.fpga
++	if !s.useSW && s.hwCnt > 0 {
++		if s.isAsync {
++			err := fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
++			fpga.eng.arenaBusy.Add(-1)
++			s.isAsync = false
++			if err != nil {
++				fpga.eng.recordWindowError()
++				return nil, err
++			}
++		}
++		fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
++		for k := 0; k < s.hwCnt; k++ {
++			if s.descs[k].Status != 0 {
++				return nil, ErrAuthFailed
++			}
++			fpga.statsBucket().rx.recordHW(s.chunks[s.descIdx[k]].pLen)
++		}
++	}
++
++	base := s.chunks[0].pos
++	outN := 0
++	for i := 0; i < s.nChunks; i++ {
++		c := &s.chunks[i]
++		if c.pLen == 0 {
++			if _, err := fpga.soft.Open(nil, c.nonce[:], s.slotBuf[c.pos:c.pos+FPGATagLen], nil); err != nil {
++				return nil, ErrAuthFailed
++			}
++			fpga.statsBucket().rx.recordSW(0, FallbackShortPayload)
++			continue
++		}
++		var plain []byte
++		if s.useSW {
++			var err error
++			plain, err = fpga.soft.Open(s.slotBuf[c.pos:c.pos], c.nonce[:], s.slotBuf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
++			if err != nil {
++				return nil, ErrAuthFailed
++			}
++			fpga.statsBucket().rx.recordSW(c.pLen, FallbackShortPayload)
++		} else {
++			plain = s.slotBuf[c.pos : c.pos+c.pLen]
++		}
++		if base+outN != c.pos {
++			copy(s.slotBuf[base+outN:base+outN+len(plain)], plain)
++		}
++		outN += len(plain)
++	}
++	return s.slotBuf[base : base+outN], nil
++}
++
++func cleanupAsyncRXSlot(s *fpgaAsyncRXSlot) {
++	if s == nil || s.fpga == nil || s.fpga.eng == nil || s.fpga.eng.arena == nil {
++		return
++	}
++	if s.isAsync {
++		_ = s.fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
++		s.fpga.eng.arenaBusy.Add(-1)
++		s.isAsync = false
++	}
++	s.fpga.eng.arena.ReleaseSlot(s.slotOff)
++}
++
++func (r *SSArenaReader) tryNonblockFillRXSlot(fpga *fpgaAEAD, want int, srcRaw syscall.RawConn) (uint32, []byte, int, bool) {
++	if fpga.eng.arena.FreeSlotCount() < 4 {
++		return 0, nil, 0, false
++	}
++	if !r.hasCompleteWork() && srcRaw == nil {
++		return 0, nil, 0, false
++	}
++	slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
++	if !ok {
++		return 0, nil, 0, false
++	}
++	total := copy(slotBuf, r.rxStash)
++	if srcRaw != nil && total < want {
++		topMax := want - total
++		_ = srcRaw.Control(func(fd uintptr) {
++			for {
++				r1, _, errno := syscall.Syscall(syscall.SYS_READ, fd,
++					uintptr(unsafe.Pointer(&slotBuf[total])), uintptr(topMax))
++				if errno == syscall.EINTR {
++					continue
++				}
++				if errno == 0 && r1 > 0 {
++					total += int(r1)
++				}
++				return
++			}
++		})
++		runtime.KeepAlive(slotBuf)
++	}
++	if total == len(r.rxStash) && !r.hasCompleteWork() {
++		fpga.eng.arena.ReleaseSlot(slotOff)
++		return 0, nil, 0, false
++	}
++	r.rxStash = r.rxStash[:0]
++	return slotOff, slotBuf, total, true
++}
++
++func (r *SSArenaReader) readCoreFPGAArena(
++	fpga *fpgaAEAD, nonce []byte, maxPlain int, holdOut bool, dst []byte, src io.Reader, srcRaw syscall.RawConn,
++) ([]byte, int, bool, error) {
++	if holdOut && len(dst) == 0 {
++		if cap(r.directSWBuf) < 32768 {
++			r.directSWBuf = make([]byte, 32768)
++		}
++		dst = r.directSWBuf[:32768]
++	}
++	if fpga.eng == nil || fpga.eng.arena == nil {
++		n, err := r.readIntoSoftware(nonce, dst, src)
++		return dst[:n], n, false, err
++	}
++	slotCap := int(fpga.eng.arena.info.SlotSize)
++	maxHW := fpga.eng.maxJobDataLen()
++	if slotCap <= ssHdrLen+gcmTagSize {
++		n, err := r.readIntoSoftware(nonce, dst, src)
++		return dst[:n], n, false, err
++	}
++	if maxPlain <= 0 || maxPlain > slotCap {
++		maxPlain = slotCap
++	}
++
++	for {
++		want := r.computeReadTarget(maxPlain, slotCap)
++		if r.hasPendingLen && want < r.pendingLen+gcmTagSize {
++			want = r.pendingLen + gcmTagSize
++		}
++
++		if r.asyncRX != nil {
++			cur := r.asyncRX
++			r.asyncRX = nil
++
++			var nextOff uint32
++			var nextBuf []byte
++			var nextTotal int
++			var gotNext bool
++			if r.pendingErr == nil && !(r.hasPendingLen && (r.pendingLen > maxHW || r.pendingLen+gcmTagSize > slotCap)) {
++				nextOff, nextBuf, nextTotal, gotNext = r.tryNonblockFillRXSlot(fpga, want, srcRaw)
++			}
++
++			plain, err := finishAsyncRXSlot(cur)
++			if err != nil {
++				fpga.eng.arena.ReleaseSlot(cur.slotOff)
++				if gotNext {
++					fpga.eng.arena.ReleaseSlot(nextOff)
++				}
++				return nil, 0, false, err
++			}
++			if gotNext {
++				ns, nerr := r.launchAsyncRXSlot(fpga, nonce, maxPlain, nextOff, nextBuf, nextTotal)
++				if nerr != nil {
++					r.pendingErr = nerr
++				} else {
++					r.asyncRX = ns
++				}
++			}
++			if len(plain) == 0 {
++				fpga.eng.arena.ReleaseSlot(cur.slotOff)
++				continue
++			}
++			if holdOut {
++				r.heldOutDev = fpga.eng.arena
++				r.heldOutOff = cur.slotOff
++				r.hasHeldOut = true
++				return plain, len(plain), true, nil
++			}
++			copied := copy(dst, plain)
++			if copied < len(plain) {
++				r.savePlainStash(plain[copied:])
++			}
++			fpga.eng.arena.ReleaseSlot(cur.slotOff)
++			return dst[:copied], copied, false, nil
++		}
++
++		if r.pendingErr != nil {
++			err := r.pendingErr
++			r.pendingErr = nil
++			return nil, 0, false, err
++		}
++		if fpga.eng.inCooldown() || (r.hasPendingLen && (r.pendingLen > maxHW || r.pendingLen+gcmTagSize > slotCap)) {
++			n, err := r.readIntoSoftware(nonce, dst, src)
++			return dst[:n], n, false, err
++		}
++
++		if r.hasCompleteWork() {
++			slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
++			if !ok {
++				n, err := r.readIntoSoftware(nonce, dst, src)
++				return dst[:n], n, false, err
++			}
++			total := copy(slotBuf, r.rxStash)
++			r.rxStash = r.rxStash[:0]
++			if srcRaw != nil && total < want {
++				topMax := want - total
++				_ = srcRaw.Control(func(fd uintptr) {
++					for {
++						r1, _, errno := syscall.Syscall(syscall.SYS_READ, fd,
++							uintptr(unsafe.Pointer(&slotBuf[total])), uintptr(topMax))
++						if errno == syscall.EINTR {
++							continue
++						}
++						if errno == 0 && r1 > 0 {
++							total += int(r1)
++						}
++						return
++					}
++				})
++				runtime.KeepAlive(slotBuf)
++			}
++			cur, err := r.launchAsyncRXSlot(fpga, nonce, maxPlain, slotOff, slotBuf, total)
++			if err != nil {
++				return nil, 0, false, err
++			}
++			if cur != nil {
++				r.asyncRX = cur
++			}
++			continue
++		}
++
++		if srcRaw != nil {
++			stashLen := len(r.rxStash)
++			maxRead := want - stashLen
++			if maxRead < 1 {
++				maxRead = slotCap - stashLen
++			}
++			if maxRead < 1 {
++				n, err := r.readIntoSoftware(nonce, dst, src)
++				return dst[:n], n, false, err
++			}
++			var slotOff uint32
++			var slotBuf []byte
++			var total int
++			var readErr error
++			var slotBusy bool
++
++			rcErr := srcRaw.Read(func(fd uintptr) bool {
++				sOff, sBuf, ok := fpga.eng.arena.TryAcquireSlot()
++				if !ok {
++					slotBusy = true
++					return true
++				}
++				if stashLen > 0 {
++					copy(sBuf[:stashLen], r.rxStash)
++				}
++				for {
++					r1, _, errno := syscall.Syscall(syscall.SYS_READ, fd,
++						uintptr(unsafe.Pointer(&sBuf[stashLen])), uintptr(maxRead))
++					if errno == syscall.EINTR {
++						continue
++					}
++					if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
++						fpga.eng.arena.ReleaseSlot(sOff)
++						return false
++					}
++					if errno != 0 {
++						fpga.eng.arena.ReleaseSlot(sOff)
++						readErr = errno
++						return true
++					}
++					if r1 == 0 {
++						fpga.eng.arena.ReleaseSlot(sOff)
++						if stashLen > 0 || r.hasPendingLen {
++							readErr = io.ErrUnexpectedEOF
++						} else {
++							readErr = io.EOF
++						}
++						return true
++					}
++					slotOff, slotBuf, total = sOff, sBuf, stashLen+int(r1)
++					return true
++				}
++			})
++			if slotBusy {
++				n, err := r.readIntoSoftware(nonce, dst, src)
++				return dst[:n], n, false, err
++			}
++			if rcErr != nil {
++				return nil, 0, false, rcErr
++			}
++			if readErr != nil {
++				return nil, 0, false, readErr
++			}
++			r.rxStash = r.rxStash[:0]
++			cur, err := r.launchAsyncRXSlot(fpga, nonce, maxPlain, slotOff, slotBuf, total)
++			if err != nil {
++				return nil, 0, false, err
++			}
++			if cur != nil {
++				r.asyncRX = cur
++			}
++			continue
++		}
++
++		stashLen := len(r.rxStash)
++		maxRead := want - stashLen
++		if maxRead < 1 {
++			maxRead = slotCap - stashLen
++		}
++		if cap(r.swBuf) < maxRead {
++			r.swBuf = make([]byte, maxRead)
++		}
++		n, rerr := src.Read(r.swBuf[:maxRead])
++		if n == 0 {
++			if rerr == io.EOF && (stashLen > 0 || r.hasPendingLen) {
++				return nil, 0, false, io.ErrUnexpectedEOF
++			}
++			return nil, 0, false, rerr
++		}
++		slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
++		if !ok {
++			r.rxStash = append(r.rxStash, r.swBuf[:n]...)
++			sn, serr := r.readIntoSoftware(nonce, dst, src)
++			return dst[:sn], sn, false, serr
++		}
++		total := copy(slotBuf, r.rxStash)
++		total += copy(slotBuf[total:], r.swBuf[:n])
++		r.rxStash = r.rxStash[:0]
++		cur, err := r.launchAsyncRXSlot(fpga, nonce, maxPlain, slotOff, slotBuf, total)
++		if err != nil {
++			return nil, 0, false, err
++		}
++		if cur != nil {
++			r.asyncRX = cur
++			continue
++		}
++		if rerr != nil {
++			if rerr == io.EOF && (len(r.rxStash) > 0 || r.hasPendingLen) {
++				return nil, 0, false, io.ErrUnexpectedEOF
++			}
++			return nil, 0, false, rerr
++		}
++	}
++}
++
++
++func (r *SSArenaReader) readDirectPlatform(nonce []byte, src io.Reader, srcRaw syscall.RawConn) ([]byte, bool, error) {
++	if fpga := unwrapFPGAAEAD(r.aead); fpga != nil && !fpga.closed.Load() && fpga.eng != nil && fpga.eng.arena != nil {
++		sl, _, zc, err := r.readCoreFPGAArena(fpga, nonce, 0, true, nil, src, srcRaw)
++		return sl, zc, err
++	}
++	if cap(r.directSWBuf) < 32768 {
++		r.directSWBuf = make([]byte, 32768)
++	}
++	buf := r.directSWBuf[:32768]
++	n, err := r.readIntoPlatform(nonce, buf, src, srcRaw)
++	return buf[:n], false, err
++}
++
++func (r *SSArenaReader) closePlatform() {
++	r.ReleaseHeldOutSlot()
++	if r.asyncRX != nil {
++		cleanupAsyncRXSlot(r.asyncRX)
++		r.asyncRX = nil
++	}
++}
+diff --git a/third_party/go-zx279133-sec/fpga_test.go b/third_party/go-zx279133-sec/fpga_test.go
+new file mode 100644
+index 0000000..f025921
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_test.go
+@@ -0,0 +1,579 @@
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"bytes"
++	"crypto/aes"
++	"crypto/cipher"
++	"encoding/binary"
++	"encoding/hex"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++)
++
++// rtlSimFPGATransport simulates the exact Artix-7 XC7A100T M4 Mode B RTL
++// register map (0x88B6) and multi-job AEAD batch frame processor (0x88B5).
++type rtlSimFPGATransport struct {
++	mu          sync.Mutex
++	stagingKey  [8]uint32
++	slots       [512]struct {
++		valid bool
++		alg   uint8
++		key   [32]byte
++	}
++	rxDataCount uint32
++	failNextWin atomic.Int32
++}
++
++func newRTLSimFPGATransport() *rtlSimFPGATransport {
++	return &rtlSimFPGATransport{}
++}
++
++func (*rtlSimFPGATransport) Iface() string   { return "fpga0" }
++func (*rtlSimFPGATransport) SrcMAC() [6]byte { return [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x02} }
++func (*rtlSimFPGATransport) DstMAC() [6]byte { return defaultFPGADstMAC }
++func (*rtlSimFPGATransport) Close() error    { return nil }
++
++func (m *rtlSimFPGATransport) simulateHotReset() {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.rxDataCount = 0
++	for i := range m.slots {
++		m.slots[i].valid = false
++		clear(m.slots[i].key[:])
++	}
++}
++
++func (m *rtlSimFPGATransport) CtrlRead(addr uint16) (uint32, error) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	switch addr {
++	case FPGARegMagicVer:
++		return FPGAMagicVerM4, nil
++	case FPGARegRxDataCount:
++		return m.rxDataCount, nil
++	case FPGARegCryptoCap:
++		return 0x00030007, nil // AES-128-GCM | AES-256-GCM | ChaCha20-Poly1305
++	default:
++		return 0, nil
++	}
++}
++
++func (m *rtlSimFPGATransport) CtrlWrite(addr uint16, val uint32) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if addr >= FPGARegKeyDataBase && addr < FPGARegKeyDataBase+32 && (addr&3) == 0 {
++		m.stagingKey[(addr-FPGARegKeyDataBase)/4] = val
++		return nil
++	}
++	if addr == FPGARegKeyMeta && (val&0x80000000) != 0 {
++		slot := val & 0x1ff
++		alg := uint8((val >> 9) & 0x7)
++		valid := (val & (1 << 12)) != 0
++		m.slots[slot].valid = valid
++		m.slots[slot].alg = alg
++		if valid {
++			for i := 0; i < 8; i++ {
++				binary.BigEndian.PutUint32(m.slots[slot].key[i*4:], m.stagingKey[i])
++			}
++		} else {
++			clear(m.slots[slot].key[:])
++		}
++	}
++	return nil
++}
++
++func (m *rtlSimFPGATransport) buildSlotAEADLocked(slot uint16, alg uint8) (cipher.AEAD, bool) {
++	if slot >= 512 || !m.slots[slot].valid || m.slots[slot].alg != alg {
++		return nil, false
++	}
++	switch alg {
++	case FPGAAlgAES128GCM:
++		blk, err := aes.NewCipher(m.slots[slot].key[:16])
++		if err != nil {
++			return nil, false
++		}
++		g, err := cipher.NewGCM(blk)
++		return g, err == nil
++	case FPGAAlgAES256GCM:
++		blk, err := aes.NewCipher(m.slots[slot].key[:32])
++		if err != nil {
++			return nil, false
++		}
++		g, err := cipher.NewGCM(blk)
++		return g, err == nil
++	case FPGAAlgChaCha20Poly1305:
++		c, err := NewSoftwareChaCha20Poly1305(m.slots[slot].key[:32])
++		return c, err == nil
++	default:
++		return nil, false
++	}
++}
++
++func (m *rtlSimFPGATransport) ExchangeBatchWindow(txFrames [][]byte, rxBufs [][]byte) ([]int, error) {
++	if rem := m.failNextWin.Load(); rem > 0 {
++		m.failNextWin.Add(-1)
++		return nil, syscall.ETIMEDOUT
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++
++	gotLens := make([]int, len(txFrames))
++	for fIdx, tx := range txFrames {
++		if len(tx) < FPGAMinFrameLen || len(tx) > FPGAMaxFrameLen {
++			return nil, ErrInvalidArg
++		}
++		if binary.BigEndian.Uint16(tx[12:14]) != FPGAEtherTypeData ||
++			binary.BigEndian.Uint16(tx[14:16]) != FPGAMagic {
++			return nil, ErrInvalidArg
++		}
++		m.rxDataCount++
++		rx := rxBufs[fIdx][:len(tx)]
++		copy(rx, tx)
++		copy(rx[0:6], tx[6:12])
++		copy(rx[6:12], tx[0:6])
++		rx[19] |= 0x80 // reply flag
++
++		jobCount := int(tx[18])
++		off := FPGABatchHeaderLen
++		for j := 0; j < jobCount; j++ {
++			keyID := binary.BigEndian.Uint16(tx[off+0 : off+2])
++			op := tx[off+2]
++			decrypt := (op & 0x80) != 0
++			alg := op & 0x0f
++			aadLen := int(binary.BigEndian.Uint16(tx[off+4 : off+6]))
++			dataLen := int(binary.BigEndian.Uint16(tx[off+6 : off+8]))
++			nonce := tx[off+8 : off+20]
++			aad := tx[off+24 : off+24+aadLen]
++			dataPos := off + 24 + aadLen
++			tagPos := dataPos + dataLen
++
++			aead, ok := m.buildSlotAEADLocked(keyID, alg)
++			if !ok {
++				rx[off+3] = 0x02 // invalid key slot
++				clear(rx[dataPos : tagPos+16])
++			} else if !decrypt {
++				sealed := aead.Seal(nil, nonce, tx[dataPos:dataPos+dataLen], aad)
++				rx[off+3] = 0x00
++				copy(rx[dataPos:dataPos+dataLen], sealed[:dataLen])
++				copy(rx[tagPos:tagPos+16], sealed[dataLen:])
++			} else {
++				full := make([]byte, dataLen+16)
++				copy(full, tx[dataPos:dataPos+dataLen])
++				copy(full[dataLen:], tx[tagPos:tagPos+16])
++				pt, err := aead.Open(nil, nonce, full, aad)
++				if err != nil {
++					rx[off+3] = 0x01 // auth failed -> RTL zero-fills payload+tag
++					clear(rx[dataPos : tagPos+16])
++				} else {
++					rx[off+3] = 0x00
++					copy(rx[dataPos:dataPos+dataLen], pt)
++				}
++			}
++			off += fpgaJobWireSize(aadLen, dataLen)
++		}
++		gotLens[fIdx] = len(tx)
++	}
++	return gotLens, nil
++}
++
++// TestRFC8439ChaCha20Poly1305Vector verifies pure-stdlib swChaCha20Poly1305 against
++// RFC 8439 Section 2.8.2 official AEAD test vector.
++func TestRFC8439ChaCha20Poly1305Vector(t *testing.T) {
++	key, _ := hex.DecodeString("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
++	nonce, _ := hex.DecodeString("070000004041424344454647")
++	aad, _ := hex.DecodeString("50515253c0c1c2c3c4c5c6c7")
++	pt := []byte("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
++	wantCT, _ := hex.DecodeString(
++		"d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6" +
++			"3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36" +
++			"92p"[0:0] +
++			"92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc" +
++			"3ff4def08e4b7a9de576d26586cec64b6116" +
++			"1ae10b594f09e26a7e902ecbd0600691")
++
++	aead, err := NewSoftwareChaCha20Poly1305(key)
++	if err != nil {
++		t.Fatalf("NewSoftwareChaCha20Poly1305: %v", err)
++	}
++	got := aead.Seal(nil, nonce, pt, aad)
++	if !bytes.Equal(got, wantCT) {
++		t.Fatalf("RFC 8439 ciphertext mismatch:\ngot : %x\nwant: %x", got, wantCT)
++	}
++	dec, err := aead.Open(nil, nonce, got, aad)
++	if err != nil || !bytes.Equal(dec, pt) {
++		t.Fatalf("RFC 8439 open failed: err=%v", err)
++	}
++	got[len(got)-1] ^= 0x01
++	if _, err := aead.Open(nil, nonce, got, aad); err == nil {
++		t.Fatalf("tampered RFC 8439 tag must fail authentication")
++	}
++}
++
++func TestFPGAModeBConcurrentBatchAndTamper(t *testing.T) {
++	t.Setenv(EnvPrismFPGAOffload, "all")
++	sim := newRTLSimFPGATransport()
++	cleanup := SetFPGATransportForTest(sim)
++	defer cleanup()
++
++	if !FPGAAvailable() || !FPGAChaCha20Available() {
++		t.Fatalf("expected simulated FPGA Mode B engine available")
++	}
++
++	k128 := bytes.Repeat([]byte{0x12}, 16)
++	k256 := bytes.Repeat([]byte{0x34}, 32)
++	kCha := bytes.Repeat([]byte{0x56}, 32)
++
++	a128, hw1, err := NewFPGAAESGCM(k128, nil)
++	if err != nil || !hw1 {
++		t.Fatalf("NewFPGAAESGCM(128): hw=%v err=%v", hw1, err)
++	}
++	defer CloseAEAD(a128)
++
++	a256, hw2, err := NewFPGAAESGCM(k256, nil)
++	if err != nil || !hw2 {
++		t.Fatalf("NewFPGAAESGCM(256): hw=%v err=%v", hw2, err)
++	}
++	defer CloseAEAD(a256)
++
++	aCha, hw3, err := NewFPGAChaCha20Poly1305(kCha, nil)
++	if err != nil || !hw3 {
++		t.Fatalf("NewFPGAChaCha20Poly1305: hw=%v err=%v", hw3, err)
++	}
++	defer CloseAEAD(aCha)
++
++	// 1. Concurrent 24-goroutine micro-batching across all 3 ciphers + in-place Seal/Open
++	ciphers := []cipher.AEAD{a128, a256, aCha}
++	var wg sync.WaitGroup
++	for g := 0; g < 24; g++ {
++		wg.Add(1)
++		go func(id int) {
++			defer wg.Done()
++			c := ciphers[id%len(ciphers)]
++			var nonce [12]byte
++			binary.LittleEndian.PutUint32(nonce[:4], uint32(id))
++			aad := []byte("tls13-aad-hdr")
++			for iter := 0; iter < 12; iter++ {
++				binary.LittleEndian.PutUint32(nonce[4:8], uint32(iter))
++				pt := bytes.Repeat([]byte{byte(id + iter + 1)}, 512+(iter*17))
++				buf := make([]byte, len(pt), len(pt)+16)
++				copy(buf, pt)
++				ct := c.Seal(buf[:0], nonce[:], buf, aad)
++				// Tamper check on first iteration
++				if iter == 0 {
++					bad := append([]byte(nil), ct...)
++					bad[len(bad)-1] ^= 0x80
++					if _, tErr := c.Open(nil, nonce[:], bad, aad); tErr == nil {
++						t.Errorf("tampered tag accepted on goroutine %d", id)
++						return
++					}
++				}
++				dec, oErr := c.Open(ct[:0], nonce[:], ct, aad)
++				if oErr != nil || !bytes.Equal(dec, pt) {
++					t.Errorf("roundtrip failed on goroutine %d iter %d: %v", id, iter, oErr)
++					return
++				}
++			}
++		}(g)
++	}
++	wg.Wait()
++
++	// 2. Oversize (>1840B) and short (<128B) transparent fallback
++	var nonce [12]byte
++	shortPT := []byte("short-header")
++	ctShort := aCha.Seal(nil, nonce[:], shortPT, nil)
++	if dec, err := aCha.Open(nil, nonce[:], ctShort, nil); err != nil || !bytes.Equal(dec, shortPT) {
++		t.Fatalf("short payload fallback failed: %v", err)
++	}
++	jumboPT := bytes.Repeat([]byte{0xab}, 8192)
++	ctJumbo := a256.Seal(nil, nonce[:], jumboPT, nil)
++	if dec, err := a256.Open(nil, nonce[:], ctJumbo, nil); err != nil || !bytes.Equal(dec, jumboPT) {
++		t.Fatalf("jumbo 8KiB payload fallback failed: %v", err)
++	}
++
++	// 3. Shadowsocks 16 KiB multi-chunk pipelined FPGA TX -> SSArenaReader RX
++	ssPayload := make([]byte, 16384)
++	for i := range ssPayload {
++		ssPayload[i] = byte(i * 31)
++	}
++	var wire bytes.Buffer
++	var txNonce, rxNonce [12]byte
++	w := NewSSArenaWriter(aCha, 0x3FFF)
++	nW, err := w.WriteChunks(txNonce[:], ssPayload, &wire, nil)
++	if err != nil || nW != len(ssPayload) {
++		t.Fatalf("SSArenaWriter.WriteChunks(FPGA): n=%d err=%v", nW, err)
++	}
++	r := NewSSArenaReader(aCha, 0xFFFF)
++	gotSS := make([]byte, 0, len(ssPayload))
++	tmp := make([]byte, 4096)
++	for len(gotSS) < len(ssPayload) {
++		nR, rErr := r.ReadInto(rxNonce[:], tmp, &wire, nil)
++		if nR > 0 {
++			gotSS = append(gotSS, tmp[:nR]...)
++		}
++		if rErr != nil {
++			t.Fatalf("SSArenaReader.ReadInto(FPGA): %v", rErr)
++		}
++	}
++	if !bytes.Equal(gotSS, ssPayload) {
++		t.Fatalf("Shadowsocks 16KiB FPGA multi-chunk stream mismatch")
++	}
++
++	// 4. Hot-reset + single transient timeout lossless recovery & automatic shadow key reprogram
++	sim.simulateHotReset()
++	sim.failNextWin.Store(1)
++	probePT := bytes.Repeat([]byte{0x7e}, 600)
++	// First op hits transient timeout and completes losslessly in fallback while marking needReprobe.
++	ct1 := aCha.Seal(nil, nonce[:], probePT, nil)
++	if dec1, err := aCha.Open(nil, nonce[:], ct1, nil); err != nil || !bytes.Equal(dec1, probePT) {
++		t.Fatalf("post-hot-reset lossless roundtrip failed: %v", err)
++	}
++
++	snap := SnapshotFPGATelemetry()
++	if !snap.Available || snap.ActiveSlots != 3 {
++		t.Fatalf("unexpected FPGA telemetry active slots: %+v", snap)
++	}
++	if snap.AESGCM.TX.HWOps == 0 || snap.ChaCha20Poly1305.TX.HWOps == 0 {
++		t.Fatalf("expected non-zero HW ops for both AES-GCM and ChaCha20: %+v", snap)
++	}
++	if snap.KeyReprograms == 0 {
++		t.Fatalf("expected automatic shadow key reprogram after hot reset: %+v", snap)
++	}
++}
++
++func TestFPGAArena16KBMultiChunkAndSmallPacketCoalescing(t *testing.T) {
++	arenaMem := make([]byte, 16*65536)
++	keys := make(map[uint16]cipher.AEAD)
++
++	kCha := make([]byte, 32)
++	for i := range kCha {
++		kCha[i] = byte(0x50 + i)
++	}
++	swCha, err := NewSoftwareChaCha20Poly1305(kCha)
++	if err != nil {
++		t.Fatal(err)
++	}
++	keys[0] = swCha
++
++	dev := &fpgaArenaDevice{
++		arena: arenaMem,
++		info: fpgaKernelInfo{
++			ArenaSize:      uint32(len(arenaMem)),
++			SlotSize:       65536,
++			NumSlots:       16,
++			RingWindow:     8,
++			MaxRecordBytes: 65535,
++			MagicVer:       FPGAMagicVerM4,
++			CryptoCap:      0x0004023f,
++		},
++	}
++	dev.freeMask.Store(0xffff)
++	var submitCalls atomic.Uint64
++	var submitJobs atomic.Uint64
++	dev.submitHook = func(descs []fpgaKernelJobDesc) error {
++		submitCalls.Add(1)
++		submitJobs.Add(uint64(len(descs)))
++		for i := range descs {
++			d := &descs[i]
++			c := keys[d.KeyID]
++			aad := arenaMem[d.AADOff : d.AADOff+uint32(d.AADLen)]
++			in := arenaMem[d.InOff : d.InOff+uint32(d.DataLen)]
++			if d.Decrypt == 0 {
++				res := c.Seal(nil, d.Nonce[:], in, aad)
++				copy(arenaMem[d.OutOff:d.OutOff+uint32(d.DataLen)], res[:d.DataLen])
++				copy(d.Tag[:], res[d.DataLen:])
++				d.Status = 0
++			} else {
++				full := make([]byte, int(d.DataLen)+16)
++				copy(full, in)
++				copy(full[d.DataLen:], d.Tag[:])
++				pt, oErr := c.Open(nil, d.Nonce[:], full, aad)
++				if oErr != nil {
++					clear(arenaMem[d.OutOff : d.OutOff+uint32(d.DataLen)])
++					d.Status = 1
++				} else {
++					copy(arenaMem[d.OutOff:d.OutOff+uint32(d.DataLen)], pt)
++					d.Status = 0
++				}
++			}
++		}
++		return nil
++	}
++
++	eng := &FPGAEngine{
++		arena:     dev,
++		magicVer:  FPGAMagicVerM4,
++		cryptoCap: 0x0004023f,
++		stopCh:    make(chan struct{}),
++	}
++	aead := &fpgaAEAD{
++		eng:      eng,
++		slot:     0,
++		alg:      FPGAAlgChaCha20Poly1305,
++		minBytes: FPGADefaultMinBytes,
++		fallback: swCha,
++		soft:     swCha,
++	}
++
++	// 1. 48 KiB Shadowsocks stream (2 x 16,383B + 16,382B = 3 chunks in ONE ioctl!)
++	plain48k := make([]byte, 49148)
++	for i := range plain48k {
++		plain48k[i] = byte((i*31 + 7) & 0xff)
++	}
++	var wireBuf bytes.Buffer
++	var txNonce, rxNonce [12]byte
++	w := NewSSArenaWriter(aead, 0x3fff)
++	nw, err := w.WriteChunks(txNonce[:], plain48k, &wireBuf, nil)
++	if err != nil || nw != len(plain48k) {
++		t.Fatalf("WriteChunks 48K: nw=%d err=%v", nw, err)
++	}
++	if submitCalls.Load() != 1 || submitJobs.Load() != 3 {
++		t.Fatalf("expected 1 TX ioctl with 3x16KB jobs, got calls=%d jobs=%d", submitCalls.Load(), submitJobs.Load())
++	}
++
++	r := NewSSArenaReader(aead, 0x3fff)
++	got48k := make([]byte, len(plain48k))
++	nr, err := r.ReadInto(rxNonce[:], got48k, bytes.NewReader(wireBuf.Bytes()), nil)
++	if err != nil || nr != len(plain48k) || !bytes.Equal(got48k, plain48k) {
++		t.Fatalf("ReadInto 48K mismatch: nr=%d err=%v", nr, err)
++	}
++	if submitCalls.Load() != 2 || submitJobs.Load() != 6 {
++		t.Fatalf("expected 1 RX ioctl with 3x16KB jobs, got total calls=%d jobs=%d", submitCalls.Load(), submitJobs.Load())
++	}
++
++	// 2. 20 x 300B small-packet multiplexed stream -> decrypted in ONE single lookahead ioctl!
++	wireBuf.Reset()
++	wSmall := NewSSArenaWriter(aead, 300)
++	smallSrc := plain48k[:6000]
++	if _, err := wSmall.WriteChunks(txNonce[:], smallSrc, &wireBuf, nil); err != nil {
++		t.Fatal(err)
++	}
++	callsBefore := submitCalls.Load()
++	gotSmall := make([]byte, 6000)
++	nr, err = r.ReadInto(rxNonce[:], gotSmall, bytes.NewReader(wireBuf.Bytes()), nil)
++	if err != nil || nr != 6000 || !bytes.Equal(gotSmall, smallSrc) {
++		t.Fatalf("ReadInto 20x300B mismatch: nr=%d err=%v", nr, err)
++	}
++	if submitCalls.Load()-callsBefore != 1 {
++		t.Fatalf("expected 20x300B small packets to coalesce into 1 RX ioctl, got %d", submitCalls.Load()-callsBefore)
++	}
++
++	// 3. 24 concurrent goroutines hitting Seal/Open (16,384B TLS record + 256B small packets) under -race!
++	var wg sync.WaitGroup
++	for g := 0; g < 24; g++ {
++		wg.Add(1)
++		go func(id int) {
++			defer wg.Done()
++			sz := 256
++			if id%3 == 0 {
++				sz = 16384
++			}
++			var nn [12]byte
++			nn[0] = byte(id)
++			msg := plain48k[:sz]
++			aad := []byte("tls13-aad-hdr")
++			ct := aead.Seal(nil, nn[:], msg, aad)
++			pt, oErr := aead.Open(nil, nn[:], ct, aad)
++			if oErr != nil || !bytes.Equal(pt, msg) {
++				t.Errorf("goroutine %d sz=%d failed: %v", id, sz, oErr)
++			}
++		}(g)
++	}
++	wg.Wait()
++}
++
++func TestFPGAArenaAsyncRing16AndZeroCopyDirectSlice(t *testing.T) {
++	arenaMem := make([]byte, 16*65536)
++	k256 := bytes.Repeat([]byte{0x42}, 32)
++	sw256, err := NewSoftwareChaCha20Poly1305(k256)
++	if err != nil {
++		t.Fatal(err)
++	}
++	dev := &fpgaArenaDevice{
++		arena: arenaMem,
++		info: fpgaKernelInfo{
++			ArenaSize: uint32(len(arenaMem)), SlotSize: 65536, NumSlots: 16,
++			RingWindow: 16, MaxRecordBytes: 65535, MagicVer: FPGAMagicVerM4, CryptoCap: 0x000402ff,
++		},
++	}
++	dev.freeMask.Store(0xffff)
++	var mu sync.Mutex
++	var nextCookie uint32
++	var inFlight, maxInFlight int32
++	pending := make(map[uint32][]fpgaKernelJobDesc)
++	dev.submitAsyncHook = func(descs []fpgaKernelJobDesc) (uint32, error) {
++		cp := append([]fpgaKernelJobDesc(nil), descs...)
++		mu.Lock()
++		nextCookie++
++		c := nextCookie
++		pending[c] = cp
++		cur := atomic.AddInt32(&inFlight, 1)
++		for {
++			m := atomic.LoadInt32(&maxInFlight)
++			if cur <= m || atomic.CompareAndSwapInt32(&maxInFlight, m, cur) {
++				break
++			}
++		}
++		mu.Unlock()
++		return c, nil
++	}
++	dev.reapHook = func(cookie uint32, descs []fpgaKernelJobDesc) error {
++		mu.Lock()
++		cp, ok := pending[cookie]
++		delete(pending, cookie)
++		atomic.AddInt32(&inFlight, -1)
++		mu.Unlock()
++		if !ok {
++			t.Fatalf("unknown async cookie %d", cookie)
++		}
++		for i := range cp {
++			d := &cp[i]
++			aad := arenaMem[d.AADOff : d.AADOff+uint32(d.AADLen)]
++			in := arenaMem[d.InOff : d.InOff+uint32(d.DataLen)]
++			if d.Decrypt == 0 {
++				res := sw256.Seal(nil, d.Nonce[:], in, aad)
++				copy(arenaMem[d.OutOff:d.OutOff+uint32(d.DataLen)], res[:d.DataLen])
++				copy(descs[i].Tag[:], res[d.DataLen:])
++			} else {
++				full := append(append([]byte(nil), in...), d.Tag[:]...)
++				pt, oerr := sw256.Open(nil, d.Nonce[:], full, aad)
++				if oerr != nil {
++					descs[i].Status = 1
++				} else {
++					copy(arenaMem[d.OutOff:d.OutOff+uint32(d.DataLen)], pt)
++				}
++			}
++		}
++		return nil
++	}
++	eng := &FPGAEngine{arena: dev, magicVer: FPGAMagicVerM4, cryptoCap: 0x000402ff, stopCh: make(chan struct{})}
++	aead := &fpgaAEAD{eng: eng, soft: sw256, fallback: sw256, alg: FPGAAlgChaCha20Poly1305, slot: 0, minBytes: FPGADefaultMinBytes}
++	plain := make([]byte, 6*0x3fff)
++	for i := range plain {
++		plain[i] = byte(i*131 + 17)
++	}
++	var txNonce, rxNonce [12]byte
++	var wire bytes.Buffer
++	w := NewSSArenaWriter(aead, 0x3fff)
++	if nw, err := w.WriteChunks(txNonce[:], plain, &wire, nil); err != nil || nw != len(plain) {
++		t.Fatalf("async WriteChunks: nw=%d err=%v", nw, err)
++	}
++	if atomic.LoadInt32(&maxInFlight) < 2 {
++		t.Fatalf("expected TX double-slot async overlap (maxInFlight>=2), got %d", maxInFlight)
++	}
++	r := NewSSArenaReader(aead, 0x3fff)
++	var got []byte
++	for len(got) < len(plain) {
++		sl, zc, rerr := r.ReadDirectSlice(rxNonce[:], &wire, nil)
++		if rerr != nil || !zc {
++			t.Fatalf("ReadDirectSlice: zc=%v err=%v", zc, rerr)
++		}
++		got = append(got, sl...)
++	}
++	r.Close()
++	if !bytes.Equal(got, plain) || dev.FreeSlotCount() != 16 {
++		t.Fatalf("mismatch or leaked slots: match=%v free=%d", bytes.Equal(got, plain), dev.FreeSlotCount())
++	}
++}
+diff --git a/third_party/go-zx279133-sec/fpga_transport_linux.go b/third_party/go-zx279133-sec/fpga_transport_linux.go
+new file mode 100644
+index 0000000..6fd070a
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_transport_linux.go
+@@ -0,0 +1,274 @@
++//go:build linux
++
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"encoding/binary"
++	"sync"
++	"syscall"
++	"unsafe"
++)
++
++type ifreqIndex struct {
++	Name  [16]byte
++	Index int32
++	Pad   [20]byte
++}
++
++type ifreqFlags struct {
++	Name  [16]byte
++	Flags uint16
++	Pad   [22]byte
++}
++
++type ifreqHwaddr struct {
++	Name   [16]byte
++	Family uint16
++	Data   [14]byte
++	Pad    [8]byte
++}
++
++func htons16(v uint16) uint16 {
++	var b [2]byte
++	binary.BigEndian.PutUint16(b[:], v)
++	return *(*uint16)(unsafe.Pointer(&b[0]))
++}
++
++type linuxFPGATransport struct {
++	iface   string
++	ifindex int
++	srcMAC  [6]byte
++	dstMAC  [6]byte
++	ctrlFD  int
++	dataFD  int
++	ctrlMu  sync.Mutex
++	dataMu  sync.Mutex
++}
++
++func openRawPacketSocket(iface string, ethertype uint16, timeoutUsec int64) (fd int, ifindex int, srcMAC [6]byte, err error) {
++	proto := htons16(ethertype)
++	fd, err = syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, int(proto))
++	if err != nil {
++		return -1, 0, srcMAC, err
++	}
++	cleanup := func(e error) (int, int, [6]byte, error) {
++		_ = syscall.Close(fd)
++		return -1, 0, srcMAC, e
++	}
++	if len(iface) == 0 || len(iface) >= 16 {
++		return cleanup(ErrInvalidArg)
++	}
++
++	var ifrFl ifreqFlags
++	copy(ifrFl.Name[:], iface)
++	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCGIFFLAGS, uintptr(unsafe.Pointer(&ifrFl)))
++	if errno != 0 {
++		return cleanup(errno)
++	}
++	if (ifrFl.Flags & syscall.IFF_UP) == 0 {
++		return cleanup(ErrUnavailable)
++	}
++
++	var ifrIdx ifreqIndex
++	copy(ifrIdx.Name[:], iface)
++	_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCGIFINDEX, uintptr(unsafe.Pointer(&ifrIdx)))
++	if errno != 0 {
++		return cleanup(errno)
++	}
++	ifindex = int(ifrIdx.Index)
++
++	var ifrHw ifreqHwaddr
++	copy(ifrHw.Name[:], iface)
++	_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCGIFHWADDR, uintptr(unsafe.Pointer(&ifrHw)))
++	if errno != 0 {
++		return cleanup(errno)
++	}
++	copy(srcMAC[:], ifrHw.Data[0:6])
++
++	sll := &syscall.SockaddrLinklayer{
++		Protocol: proto,
++		Ifindex:  ifindex,
++		Halen:    6,
++	}
++	if bErr := syscall.Bind(fd, sll); bErr != nil {
++		return cleanup(bErr)
++	}
++
++	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 262144)
++	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 262144)
++	tv := syscall.Timeval{
++		Sec:  timeoutUsec / 1_000_000,
++		Usec: timeoutUsec % 1_000_000,
++	}
++	if tErr := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); tErr != nil {
++		return cleanup(tErr)
++	}
++	if tErr := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &tv); tErr != nil {
++		return cleanup(tErr)
++	}
++	return fd, ifindex, srcMAC, nil
++}
++
++func openDefaultFPGATransport(iface string, dstMAC [6]byte) (FPGATransport, error) {
++	cfd, ifidx, srcMAC, err := openRawPacketSocket(iface, FPGAEtherTypeCtrl, 15_000) // 15 ms ctrl timeout
++	if err != nil {
++		return nil, err
++	}
++	dfd, _, _, err := openRawPacketSocket(iface, FPGAEtherTypeData, 3_000) // 3 ms data batch watchdog
++	if err != nil {
++		_ = syscall.Close(cfd)
++		return nil, err
++	}
++	return &linuxFPGATransport{
++		iface:   iface,
++		ifindex: ifidx,
++		srcMAC:  srcMAC,
++		dstMAC:  dstMAC,
++		ctrlFD:  cfd,
++		dataFD:  dfd,
++	}, nil
++}
++
++func (t *linuxFPGATransport) Iface() string   { return t.iface }
++func (t *linuxFPGATransport) SrcMAC() [6]byte { return t.srcMAC }
++func (t *linuxFPGATransport) DstMAC() [6]byte { return t.dstMAC }
++
++func (t *linuxFPGATransport) Close() error {
++	t.ctrlMu.Lock()
++	cfd := t.ctrlFD
++	t.ctrlFD = -1
++	t.ctrlMu.Unlock()
++
++	t.dataMu.Lock()
++	dfd := t.dataFD
++	t.dataFD = -1
++	t.dataMu.Unlock()
++
++	if cfd >= 0 {
++		_ = syscall.Close(cfd)
++	}
++	if dfd >= 0 {
++		_ = syscall.Close(dfd)
++	}
++	return nil
++}
++
++func (t *linuxFPGATransport) ctrlXfer(op uint8, addr uint16, wval uint32) (uint32, error) {
++	t.ctrlMu.Lock()
++	defer t.ctrlMu.Unlock()
++	if t.ctrlFD < 0 {
++		return 0, ErrUnavailable
++	}
++
++	var tx [60]byte
++	var rx [128]byte
++	EncodeFPGACtrlFrame(&tx, t.dstMAC, t.srcMAC, op, addr, wval)
++	to := &syscall.SockaddrLinklayer{
++		Protocol: htons16(FPGAEtherTypeCtrl),
++		Ifindex:  t.ifindex,
++		Halen:    6,
++	}
++	copy(to.Addr[:6], t.dstMAC[:])
++
++	if err := syscall.Sendto(t.ctrlFD, tx[:], 0, to); err != nil {
++		return 0, err
++	}
++	for tries := 0; tries < 8; tries++ {
++		n, _, err := syscall.Recvfrom(t.ctrlFD, rx[:], 0)
++		if err != nil {
++			if err == syscall.EINTR {
++				continue
++			}
++			return 0, err
++		}
++		if val, ok := DecodeFPGACtrlReply(rx[:n], addr); ok {
++			return val, nil
++		}
++	}
++	return 0, syscall.ETIMEDOUT
++}
++
++func (t *linuxFPGATransport) CtrlRead(addr uint16) (uint32, error) {
++	return t.ctrlXfer(FPGACtrlOpRead, addr, 0)
++}
++
++func (t *linuxFPGATransport) CtrlWrite(addr uint16, val uint32) error {
++	_, err := t.ctrlXfer(FPGACtrlOpWrite, addr, val)
++	return err
++}
++
++func (t *linuxFPGATransport) ExchangeBatchWindow(txFrames [][]byte, rxBufs [][]byte) ([]int, error) {
++	t.dataMu.Lock()
++	defer t.dataMu.Unlock()
++	if t.dataFD < 0 {
++		return nil, ErrUnavailable
++	}
++	win := len(txFrames)
++	if win == 0 || len(rxBufs) < win {
++		return nil, ErrInvalidArg
++	}
++
++	// Drain any stale frame left in socket queue from an earlier timed-out window.
++	var drain [64]byte
++	for i := 0; i < 8; i++ {
++		_, _, dErr := syscall.Recvfrom(t.dataFD, drain[:], syscall.MSG_DONTWAIT)
++		if dErr != nil {
++			break
++		}
++	}
++
++	to := &syscall.SockaddrLinklayer{
++		Protocol: htons16(FPGAEtherTypeData),
++		Ifindex:  t.ifindex,
++		Halen:    6,
++	}
++	copy(to.Addr[:6], t.dstMAC[:])
++
++	wantIDs := make([]uint16, win)
++	gotLens := make([]int, win)
++	for i := 0; i < win; i++ {
++		if len(txFrames[i]) < FPGABatchHeaderLen {
++			return nil, ErrInvalidArg
++		}
++		wantIDs[i] = binary.BigEndian.Uint16(txFrames[i][16:18])
++		if err := syscall.Sendto(t.dataFD, txFrames[i], 0, to); err != nil {
++			return nil, err
++		}
++	}
++
++	var scratch [2048]byte
++	rem := win
++	maxReads := win * 4
++	for reads := 0; rem > 0 && reads < maxReads; reads++ {
++		n, _, err := syscall.Recvfrom(t.dataFD, scratch[:], 0)
++		if err != nil {
++			if err == syscall.EINTR {
++				continue
++			}
++			return nil, err
++		}
++		if n < FPGABatchHeaderLen ||
++			binary.BigEndian.Uint16(scratch[12:14]) != FPGAEtherTypeData ||
++			binary.BigEndian.Uint16(scratch[14:16]) != FPGAMagic ||
++			(scratch[19]&0x80) == 0 {
++			continue
++		}
++		bid := binary.BigEndian.Uint16(scratch[16:18])
++		for idx := 0; idx < win; idx++ {
++			if gotLens[idx] == 0 && wantIDs[idx] == bid {
++				if len(rxBufs[idx]) < n {
++					return nil, ErrInvalidArg
++				}
++				copy(rxBufs[idx][:n], scratch[:n])
++				gotLens[idx] = n
++				rem--
++				break
++			}
++		}
++	}
++	if rem > 0 {
++		return nil, syscall.ETIMEDOUT
++	}
++	return gotLens, nil
++}
+diff --git a/third_party/go-zx279133-sec/fpga_transport_other.go b/third_party/go-zx279133-sec/fpga_transport_other.go
+new file mode 100644
+index 0000000..bffcc18
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_transport_other.go
+@@ -0,0 +1,8 @@
++//go:build !linux
++
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++func openDefaultFPGATransport(iface string, dstMAC [6]byte) (FPGATransport, error) {
++	return nil, ErrUnavailable
++}
+diff --git a/third_party/go-zx279133-sec/fpga_wire.go b/third_party/go-zx279133-sec/fpga_wire.go
+new file mode 100644
+index 0000000..24a2959
+--- /dev/null
++++ b/third_party/go-zx279133-sec/fpga_wire.go
+@@ -0,0 +1,309 @@
++// SPDX-License-Identifier: MIT
++package zx279133sec
++
++import (
++	"encoding/binary"
++	"fmt"
++	"os"
++	"strings"
++)
++
++const (
++	// Artix-7 Mode B (0x88B5 data / 0x88B6 ctrl, magic 0xF701) wire constants.
++	FPGAEtherTypeData uint16 = 0x88B5
++	FPGAEtherTypeCtrl uint16 = 0x88B6
++	FPGAMagic         uint16 = 0xF701
++
++	FPGACtrlOpRead  uint8 = 0x01
++	FPGACtrlOpWrite uint8 = 0x02
++
++	FPGARegMagicVer    uint16 = 0x0000
++	FPGARegRxDataCount uint16 = 0x0010
++	FPGARegCryptoCap   uint16 = 0x0030
++	FPGARegKeyDataBase uint16 = 0x0100
++	FPGARegKeyMeta     uint16 = 0x0120
++
++	FPGAMagicVerM3 uint32 = 0xa7e50003
++	FPGAMagicVerM4 uint32 = 0xa7e50004
++
++	FPGAAlgAES128GCM        uint8 = 0
++	FPGAAlgAES256GCM        uint8 = 1
++	FPGAAlgChaCha20Poly1305 uint8 = 2
++
++	// Strict 512-slot BRAM partition:
++	//   0..499 : Mode B Go AEAD sessions (mihomo / sing-box)
++	// 500..507 : Mode A 4-Peer NPU zero-CPU hardware tunnels
++	//     511  : Live non-disruptive hardware KAT self-test
++	FPGAModeBMaxKeySlots = 500
++
++	FPGAMinFrameLen       = 60
++	FPGAMaxFrameLen       = 1966
++	FPGABatchHeaderLen    = 22
++	FPGAJobHeaderLen      = 24
++	FPGATagLen            = 16
++	FPGAMaxBatchJobs      = 32
++	FPGARingWindow        = 4
++	FPGAMaxSingleJobData  = 1840
++	FPGAMaxSingleJobTotal = 1896
++	FPGADefaultMinBytes   = 128
++
++	EnvPrismFPGAOffload = "PRISM_FPGA_OFFLOAD"
++	EnvPrismFPGAIface   = "PRISM_FPGA_IFACE"
++	EnvPrismFPGAMAC     = "PRISM_FPGA_MAC"
++	EnvPrismNoFPGA      = "PRISM_NO_FPGA"
++	EnvPrismFPGAForce   = "PRISM_FPGA_FORCE"
++
++	DefaultFPGAIface = "fpga0"
++)
++
++var defaultFPGADstMAC = [6]byte{0x02, 0xa7, 0xe5, 0x00, 0x00, 0x01}
++
++// FPGAOffloadPolicy describes how FPGA Mode B coordinates with BTTL SEC.
++type FPGAOffloadPolicy string
++
++const (
++	FPGAPolicyOff  FPGAOffloadPolicy = "off"
++	FPGAPolicyAuto FPGAOffloadPolicy = "auto" // ChaCha20 -> FPGA; AES-GCM -> SEC primary + FPGA overflow
++	FPGAPolicyAll  FPGAOffloadPolicy = "all"  // ChaCha20 + AES-128/256-GCM (128..1840B) -> FPGA, >1840B -> SEC/SW
++)
++
++// ResolveFPGAPolicy parses PRISM_NO_FPGA / PRISM_FPGA_OFFLOAD / DisabledByEnv.
++func ResolveFPGAPolicy() FPGAOffloadPolicy {
++	if isEnvTrue(EnvPrismNoFPGA) {
++		return FPGAPolicyOff
++	}
++	if DisabledByEnv() && !isEnvTrue(EnvPrismFPGAForce) {
++		return FPGAPolicyOff
++	}
++	raw := strings.ToLower(strings.TrimSpace(os.Getenv(EnvPrismFPGAOffload)))
++	switch raw {
++	case "0", "off", "false", "no", "disabled":
++		return FPGAPolicyOff
++	case "2", "all", "prefer", "prefer_fpga", "full":
++		return FPGAPolicyAll
++	default:
++		return FPGAPolicyAuto
++	}
++}
++
++// FPGAOffloadEnabled reports whether FPGA Mode B policy is enabled ("auto" or "all").
++func FPGAOffloadEnabled() bool {
++	return ResolveFPGAPolicy() != FPGAPolicyOff
++}
++
++// PreferFPGAForAES reports whether 128..1840B AES-128/256-GCM should prefer FPGA over BTTL SEC.
++func PreferFPGAForAES() bool {
++	return ResolveFPGAPolicy() == FPGAPolicyAll
++}
++
++func resolveFPGAIface() string {
++	if v := strings.TrimSpace(os.Getenv(EnvPrismFPGAIface)); v != "" {
++		return v
++	}
++	return DefaultFPGAIface
++}
++
++func resolveFPGADstMAC() [6]byte {
++	raw := strings.TrimSpace(os.Getenv(EnvPrismFPGAMAC))
++	if raw == "" {
++		return defaultFPGADstMAC
++	}
++	var mac [6]byte
++	var parts [6]uint
++	n, err := fmt.Sscanf(raw, "%x:%x:%x:%x:%x:%x",
++		&parts[0], &parts[1], &parts[2], &parts[3], &parts[4], &parts[5])
++	if err != nil || n != 6 {
++		return defaultFPGADstMAC
++	}
++	for i := 0; i < 6; i++ {
++		if parts[i] > 0xff {
++			return defaultFPGADstMAC
++		}
++		mac[i] = byte(parts[i])
++	}
++	return mac
++}
++
++// FPGAJob represents a single AEAD encrypt/decrypt job inside a Mode B 0x88B5 frame.
++type FPGAJob struct {
++	KeyID   uint16
++	Alg     uint8
++	Decrypt bool
++	Nonce   [12]byte
++	AAD     []byte
++	Data    []byte // Plaintext on Encrypt; Ciphertext (without 16B tag) on Decrypt
++	Tag     [16]byte
++	Ctx     uint32
++
++	// Populated from FPGA reply frame:
++	OutData []byte // Caller-supplied destination slice (len == len(Data))
++	OutTag  [16]byte
++	Status  uint8
++}
++
++func fpgaJobWireSize(aadLen, dataLen int) int {
++	pad := (-(aadLen + dataLen)) & 7
++	return FPGAJobHeaderLen + aadLen + dataLen + FPGATagLen + pad
++}
++
++// EncodeFPGACtrlFrame encodes a 60-byte EtherType 0x88B6 register read/write frame.
++func EncodeFPGACtrlFrame(dst *[60]byte, dstMAC, srcMAC [6]byte, op uint8, addr uint16, wval uint32) {
++	clear(dst[:])
++	copy(dst[0:6], dstMAC[:])
++	copy(dst[6:12], srcMAC[:])
++	binary.BigEndian.PutUint16(dst[12:14], FPGAEtherTypeCtrl)
++	binary.BigEndian.PutUint16(dst[14:16], FPGAMagic)
++	dst[16] = op
++	dst[17] = 0
++	binary.BigEndian.PutUint16(dst[18:20], addr)
++	binary.BigEndian.PutUint32(dst[20:24], wval)
++}
++
++// DecodeFPGACtrlReply validates and extracts a 32-bit register value from an 0x88B6 reply.
++func DecodeFPGACtrlReply(rx []byte, wantAddr uint16) (uint32, bool) {
++	if len(rx) < 24 {
++		return 0, false
++	}
++	if binary.BigEndian.Uint16(rx[12:14]) != FPGAEtherTypeCtrl ||
++		binary.BigEndian.Uint16(rx[14:16]) != FPGAMagic {
++		return 0, false
++	}
++	if (rx[16]&0x80) == 0 || binary.BigEndian.Uint16(rx[18:20]) != wantAddr {
++		return 0, false
++	}
++	return binary.BigEndian.Uint32(rx[20:24]), true
++}
++
++// EncodeFPGABatchFrame serializes 1..32 jobs into an EtherType 0x88B5 Mode B frame.
++func EncodeFPGABatchFrame(dst []byte, dstMAC, srcMAC [6]byte, batchID uint16, jobs []FPGAJob) (int, error) {
++	if len(jobs) == 0 || len(jobs) > FPGAMaxBatchJobs || len(dst) < FPGAMaxFrameLen {
++		return 0, ErrInvalidArg
++	}
++	copy(dst[0:6], dstMAC[:])
++	copy(dst[6:12], srcMAC[:])
++	binary.BigEndian.PutUint16(dst[12:14], FPGAEtherTypeData)
++	binary.BigEndian.PutUint16(dst[14:16], FPGAMagic)
++	binary.BigEndian.PutUint16(dst[16:18], batchID)
++	dst[18] = uint8(len(jobs))
++	dst[19] = 0
++	dst[20] = 0
++	dst[21] = 0
++
++	off := FPGABatchHeaderLen
++	for i := range jobs {
++		j := &jobs[i]
++		wlen := fpgaJobWireSize(len(j.AAD), len(j.Data))
++		if off+wlen > FPGAMaxFrameLen {
++			return 0, ErrInvalidArg
++		}
++		op := j.Alg & 0x0f
++		if j.Decrypt {
++			op |= 0x80
++		}
++		binary.BigEndian.PutUint16(dst[off+0:off+2], j.KeyID)
++		dst[off+2] = op
++		dst[off+3] = 0
++		binary.BigEndian.PutUint16(dst[off+4:off+6], uint16(len(j.AAD)))
++		binary.BigEndian.PutUint16(dst[off+6:off+8], uint16(len(j.Data)))
++		copy(dst[off+8:off+20], j.Nonce[:])
++		binary.BigEndian.PutUint32(dst[off+20:off+24], j.Ctx)
++		off += FPGAJobHeaderLen
++
++		if len(j.AAD) > 0 {
++			copy(dst[off:off+len(j.AAD)], j.AAD)
++			off += len(j.AAD)
++		}
++		if len(j.Data) > 0 {
++			copy(dst[off:off+len(j.Data)], j.Data)
++			off += len(j.Data)
++		}
++		if j.Decrypt {
++			copy(dst[off:off+FPGATagLen], j.Tag[:])
++		} else {
++			clear(dst[off : off+FPGATagLen])
++		}
++		off += FPGATagLen
++
++		pad := (-(len(j.AAD) + len(j.Data))) & 7
++		if pad > 0 {
++			clear(dst[off : off+pad])
++			off += pad
++		}
++	}
++	if off < FPGAMinFrameLen {
++		clear(dst[off:FPGAMinFrameLen])
++		off = FPGAMinFrameLen
++	}
++	return off, nil
++}
++
++// DecodeFPGABatchReply parses an 0x88B5 reply frame into the corresponding jobs slice.
++func DecodeFPGABatchReply(rx []byte, jobs []FPGAJob) (batchID uint16, ok bool) {
++	if len(rx) < FPGABatchHeaderLen {
++		return 0, false
++	}
++	if binary.BigEndian.Uint16(rx[12:14]) != FPGAEtherTypeData ||
++		binary.BigEndian.Uint16(rx[14:16]) != FPGAMagic {
++		return 0, false
++	}
++	if (rx[19]&0x80) == 0 || int(rx[18]) != len(jobs) {
++		return 0, false
++	}
++	batchID = binary.BigEndian.Uint16(rx[16:18])
++	off := FPGABatchHeaderLen
++	for i := range jobs {
++		j := &jobs[i]
++		wlen := fpgaJobWireSize(len(j.AAD), len(j.Data))
++		if off+wlen > len(rx) {
++			return batchID, false
++		}
++		aadLen := int(binary.BigEndian.Uint16(rx[off+4 : off+6]))
++		dataLen := int(binary.BigEndian.Uint16(rx[off+6 : off+8]))
++		if aadLen != len(j.AAD) || dataLen != len(j.Data) {
++			return batchID, false
++		}
++		j.Status = rx[off+3]
++		dOff := off + FPGAJobHeaderLen + aadLen
++		if j.Status == 0 && dataLen > 0 && len(j.OutData) >= dataLen {
++			copy(j.OutData[:dataLen], rx[dOff:dOff+dataLen])
++		}
++		copy(j.OutTag[:], rx[dOff+dataLen:dOff+dataLen+FPGATagLen])
++		off += wlen
++	}
++	return batchID, true
++}
++
++// FPGATransport abstracts the raw Ethernet 0x88B5 / 0x88B6 link to Artix-7 XC7A100T.
++type FPGATransport interface {
++	Iface() string
++	SrcMAC() [6]byte
++	DstMAC() [6]byte
++	CtrlRead(addr uint16) (uint32, error)
++	CtrlWrite(addr uint16, val uint32) error
++	ExchangeBatchWindow(txFrames [][]byte, rxBufs [][]byte) ([]int, error)
++	Close() error
++}
++
++// FPGATelemetrySnapshot exposes live Artix-7 Mode B telemetry in GET /zxsec.
++type FPGATelemetrySnapshot struct {
++	Policy           string   `json:"policy"`
++	Available        bool     `json:"available"`
++	InCooldown       bool     `json:"in_cooldown"`
++	Iface            string   `json:"iface"`
++	MagicVerHex      string   `json:"magic_ver,omitempty"`
++	CryptoCapHex     string   `json:"crypto_cap,omitempty"`
++	ActiveSlots      int64    `json:"active_slots"`
++	MaxSlots         int      `json:"max_slots"`
++	TotalAllocated   uint64   `json:"total_allocated"`
++	TotalReleased    uint64   `json:"total_released"`
++	SlotFullFallback uint64   `json:"slot_full_fallbacks"`
++	KeyReprograms    uint64   `json:"key_reprograms"`
++	TXFrames         uint64   `json:"tx_frames"`
++	RXFrames         uint64   `json:"rx_frames"`
++	CoalescedFrames  uint64   `json:"coalesced_frames"`
++	CoalescedJobs    uint64   `json:"coalesced_jobs"`
++	MaxBatchJobs     uint64   `json:"max_batch_jobs"`
++	Timeouts         uint64   `json:"timeouts"`
++	AESGCM           AlgStats `json:"aes_gcm"`
++	ChaCha20Poly1305 AlgStats `json:"chacha20_poly1305"`
++}
+diff --git a/third_party/go-zx279133-sec/hooks.go b/third_party/go-zx279133-sec/hooks.go
+index 5835bc9..50f4e8e 100644
+--- a/third_party/go-zx279133-sec/hooks.go
++++ b/third_party/go-zx279133-sec/hooks.go
+@@ -19,6 +19,7 @@ var (
+ 	ReleaseTLSSessionHook          func(conn net.Conn, dir KTLSDir) bool
+ 	WrapSSMethodHook               func(cipherName string, password string, timeFunc func() time.Time, fallback any) any
+ 	NewAESGCMHook                  func(key []byte) (cipher.AEAD, error)
++	NewChaCha20Poly1305Hook        func(key []byte) (cipher.AEAD, error)
+ 	NewAESCCMHook                  func(key []byte, tagSize int) (cipher.AEAD, error)
+ 	NewAESCTRHook                  func(key, iv []byte) (cipher.Stream, error)
+ 	NewAESCBCHook                  func(key, iv []byte, decrypt bool) (CBCMode, error)
+@@ -38,6 +39,14 @@ func FastNewAESGCM(key []byte) (cipher.AEAD, error) {
+ 	return NewAESGCM(key)
+ }
+ 
++// FastNewChaCha20Poly1305 invokes any registered tracked FPGA ChaCha20-Poly1305 constructor, or NewChaCha20Poly1305.
++func FastNewChaCha20Poly1305(key []byte) (cipher.AEAD, error) {
++	if NewChaCha20Poly1305Hook != nil {
++		return NewChaCha20Poly1305Hook(key)
++	}
++	return NewChaCha20Poly1305(key)
++}
++
+ // WrapVMessConn lazily upgrades sing-vmess AES-GCM AEADs when hub ZXSEC is linked.
+ func WrapVMessConn(conn net.Conn) net.Conn {
+ 	if WrapVMessConnHook != nil && conn != nil {
+diff --git a/third_party/go-zx279133-sec/npu_tun_v2_test.go b/third_party/go-zx279133-sec/npu_tun_v2_test.go
+index 531d3c3..e8d9ffe 100644
+--- a/third_party/go-zx279133-sec/npu_tun_v2_test.go
++++ b/third_party/go-zx279133-sec/npu_tun_v2_test.go
+@@ -106,10 +106,16 @@ func TestSQMTunnelQoSClassificationAndContextStamping(t *testing.T) {
+ 		t.Fatalf("HTTPS TCP:443 unmarked must keep CS0 (0), got %d", got)
+ 	}
+ 
+-	c1, c2 := net.Pipe()
+-	defer c1.Close()
+-	defer c2.Close()
+-	sock := mockRawSocketConn{Conn: c1}
++	var sock net.Conn
++	if uc, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}); err == nil {
++		defer uc.Close()
++		sock = uc
++	} else {
++		c1, c2 := net.Pipe()
++		defer c1.Close()
++		defer c2.Close()
++		sock = mockRawSocketConn{Conn: c1}
++	}
+ 
+ 	// Proxy flow with gaming UDP port must stamp outer socket.
+ 	ctxProxy := WithFlowQoSContext(context.Background(), 0, true, 27015, false)
+diff --git a/third_party/go-zx279133-sec/ss_arena.go b/third_party/go-zx279133-sec/ss_arena.go
+index 4eb531d..d154b50 100644
+--- a/third_party/go-zx279133-sec/ss_arena.go
++++ b/third_party/go-zx279133-sec/ss_arena.go
+@@ -70,9 +70,121 @@ func (w *SSArenaWriter) WriteChunks(nonce []byte, src []byte, dst io.Writer, dst
+ 	if len(nonce) != gcmStandardNonceSz || w.aead == nil {
+ 		return 0, ErrInvalidArg
+ 	}
++	if fpga := unwrapFPGAAEAD(w.aead); fpga != nil && !fpga.closed.Load() {
++		if fpga.eng != nil && fpga.eng.arena != nil {
++			return w.writeChunksPlatform(nonce, src, dst, dstRaw)
++		}
++		return w.writeChunksFPGA(fpga, nonce, src, dst)
++	}
+ 	return w.writeChunksPlatform(nonce, src, dst, dstRaw)
+ }
+ 
++
++const fpgaSSMaxChunk = 1800
++
++func (w *SSArenaWriter) writeChunksFPGA(fpga *fpgaAEAD, nonce []byte, src []byte, dst io.Writer) (int, error) {
++	if fpga.eng == nil || fpga.eng.inCooldown() {
++		return w.writeChunksSoftware(nonce, src, dst)
++	}
++	maxC := w.maxChunk
++	if maxC <= 0 || maxC > fpgaSSMaxChunk {
++		maxC = fpgaSSMaxChunk
++	}
++	written := 0
++	var jobs [FPGARingWindow]FPGAJob
++	var jobPayOff [FPGARingWindow]int
++	var jobPayLen [FPGARingWindow]int
++
++	for len(src) > 0 {
++		var curNonce [12]byte
++		copy(curNonce[:], nonce)
++
++		rem := src
++		nChunks := 0
++		totalWire := 0
++		for nChunks < FPGARingWindow && len(rem) > 0 {
++			n := len(rem)
++			if n > maxC {
++				n = maxC
++			}
++			totalWire += ssHdrLen + n + FPGATagLen
++			rem = rem[n:]
++			nChunks++
++		}
++		if cap(w.overflow) < totalWire {
++			w.overflow = make([]byte, totalWire)
++		}
++		outBuf := w.overflow[:totalWire]
++
++		rem = src
++		off := 0
++		hwCnt := 0
++		consumed := 0
++		for cIdx := 0; cIdx < nChunks; cIdx++ {
++			n := len(rem)
++			if n > maxC {
++				n = maxC
++			}
++			chunk := rem[:n]
++			rem = rem[n:]
++			consumed += n
++
++			// 2B big-endian length header (<128B -> zero-syscall software AEAD)
++			var lenHdr [2]byte
++			binary.BigEndian.PutUint16(lenHdr[:], uint16(n))
++			fpga.soft.Seal(outBuf[off:off], curNonce[:], lenHdr[:], nil)
++			fpga.statsBucket().tx.recordSW(2, FallbackShortPayload)
++			SSIncreaseNonce(curNonce[:])
++			off += ssHdrLen
++
++			if n >= fpga.minBytes {
++				jb := &jobs[hwCnt]
++				*jb = FPGAJob{
++					KeyID:   fpga.slot,
++					Alg:     fpga.alg,
++					Decrypt: false,
++					Data:    chunk,
++					OutData: outBuf[off : off+n],
++				}
++				copy(jb.Nonce[:], curNonce[:])
++				jobPayOff[hwCnt] = off
++				jobPayLen[hwCnt] = n
++				hwCnt++
++			} else {
++				fpga.soft.Seal(outBuf[off:off], curNonce[:], chunk, nil)
++				fpga.statsBucket().tx.recordSW(n, FallbackShortPayload)
++			}
++			SSIncreaseNonce(curNonce[:])
++			off += n + FPGATagLen
++		}
++
++		if hwCnt > 0 {
++			if err := fpga.eng.SubmitJobs(jobs[:hwCnt]); err != nil {
++				// Nonce was not mutated yet; complete remaining tail cleanly via fallback.
++				nSw, swErr := w.writeChunksSoftware(nonce, src, dst)
++				return written + nSw, swErr
++			}
++			for k := 0; k < hwCnt; k++ {
++				if jobs[k].Status != 0 {
++					nSw, swErr := w.writeChunksSoftware(nonce, src, dst)
++					return written + nSw, swErr
++				}
++				tagPos := jobPayOff[k] + jobPayLen[k]
++				copy(outBuf[tagPos:tagPos+FPGATagLen], jobs[k].OutTag[:])
++				fpga.statsBucket().tx.recordHW(jobPayLen[k])
++			}
++		}
++
++		copy(nonce, curNonce[:])
++		if _, err := dst.Write(outBuf); err != nil {
++			return written, err
++		}
++		written += consumed
++		src = src[consumed:]
++	}
++	return written, nil
++}
++
+ func (w *SSArenaWriter) writeChunksSoftware(nonce []byte, src []byte, dst io.Writer) (int, error) {
+ 	written := 0
+ 	for len(src) > 0 {
+@@ -236,6 +348,12 @@ type SSArenaReader struct {
+ 	hasPendingLen bool
+ 	pendingLen    int
+ 	swBuf         []byte
++	directSWBuf   []byte
++	pendingErr    error
++	asyncRX       *fpgaAsyncRXSlot
++	heldOutDev    *fpgaArenaDevice
++	heldOutOff    uint32
++	hasHeldOut    bool
+ }
+ 
+ // NewSSArenaReader creates an Arena-backed Shadowsocks chunk reader.
+@@ -251,7 +369,40 @@ func NewSSArenaReader(aead cipher.AEAD, maxChunk int) *SSArenaReader {
+ 
+ // ReadInto reads and decrypts one or more Shadowsocks chunks into dst.
+ // nonce must be a 12-byte slice (mutated in place). srcRaw may be nil.
++func (r *SSArenaReader) ReleaseHeldOutSlot() {
++	if r.hasHeldOut {
++		r.hasHeldOut = false
++		if r.heldOutDev != nil {
++			r.heldOutDev.ReleaseSlot(r.heldOutOff)
++			r.heldOutDev = nil
++		}
++	}
++}
++
++func (r *SSArenaReader) Close() {
++	if r != nil {
++		r.closePlatform()
++	}
++}
++
++func (r *SSArenaReader) ReadDirectSlice(nonce []byte, src io.Reader, srcRaw syscall.RawConn) ([]byte, bool, error) {
++	r.ReleaseHeldOutSlot()
++	if len(nonce) != gcmStandardNonceSz || r.aead == nil {
++		return nil, false, ErrInvalidArg
++	}
++	if len(r.plainStash) > 0 {
++		if cap(r.directSWBuf) < len(r.plainStash) {
++			r.directSWBuf = make([]byte, len(r.plainStash))
++		}
++		n := copy(r.directSWBuf[:len(r.plainStash)], r.plainStash)
++		r.plainStash = r.plainStash[:0]
++		return r.directSWBuf[:n], false, nil
++	}
++	return r.readDirectPlatform(nonce, src, srcRaw)
++}
++
+ func (r *SSArenaReader) ReadInto(nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
++	r.ReleaseHeldOutSlot()
+ 	if len(dst) == 0 {
+ 		return 0, nil
+ 	}
+diff --git a/third_party/go-zx279133-sec/ss_arena_linux.go b/third_party/go-zx279133-sec/ss_arena_linux.go
+index 61c74e6..d70caba 100644
+--- a/third_party/go-zx279133-sec/ss_arena_linux.go
++++ b/third_party/go-zx279133-sec/ss_arena_linux.go
+@@ -29,7 +29,215 @@ func unwrapHWGCM(a cipher.AEAD) *hwGCM {
+ 	return nil
+ }
+ 
++func (w *SSArenaWriter) writeChunksFPGAArena(fpga *fpgaAEAD, nonce []byte, src []byte, dst io.Writer, dstRaw syscall.RawConn) (int, error) {
++	if fpga.eng == nil || fpga.eng.arena == nil || fpga.eng.inCooldown() {
++		return w.writeChunksSoftware(nonce, src, dst)
++	}
++	written := 0
++	var frames [1][]byte
++	for len(src) > 0 {
++		slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
++		if !ok {
++			n, err := w.writeChunksSoftware(nonce, src, dst)
++			return written + n, err
++		}
++		released := false
++		release := func() {
++			if !released {
++				released = true
++				fpga.eng.arena.ReleaseSlot(slotOff)
++			}
++		}
++		consumed, wireBytes, err := encodeFPGASlotChunks(fpga, nonce, w.maxChunk, src, slotOff, slotBuf)
++		if err != nil {
++			release()
++			n, swErr := w.writeChunksSoftware(nonce, src, dst)
++			return written + n, swErr
++		}
++		frames[0] = slotBuf[:wireBytes]
++		if err := w.writeFramesFromArena(dst, dstRaw, frames[:1], release); err != nil {
++			release()
++			return written, err
++		}
++		release()
++		written += consumed
++		src = src[consumed:]
++	}
++	return written, nil
++}
++
++func (r *SSArenaReader) readIntoFPGAArena(fpga *fpgaAEAD, nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
++	if fpga.eng == nil || fpga.eng.arena == nil || fpga.eng.inCooldown() {
++		return r.readIntoSoftware(nonce, dst, src)
++	}
++	slotCap := int(fpga.eng.arena.info.SlotSize)
++	maxHW := fpga.eng.maxJobDataLen()
++	if slotCap <= ssHdrLen+gcmTagSize {
++		return r.readIntoSoftware(nonce, dst, src)
++	}
++
++	for {
++		if r.hasPendingLen && (r.pendingLen > maxHW || r.pendingLen+gcmTagSize > slotCap) {
++			return r.readIntoSoftware(nonce, dst, src)
++		}
++		want := r.computeReadTarget(len(dst), slotCap)
++		if r.hasPendingLen && want < r.pendingLen+gcmTagSize {
++			want = r.pendingLen + gcmTagSize
++		}
++
++		if r.hasCompleteWork() {
++			slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
++			if !ok {
++				return r.readIntoSoftware(nonce, dst, src)
++			}
++			total := copy(slotBuf, r.rxStash)
++			r.rxStash = r.rxStash[:0]
++			if srcRaw != nil && total < want {
++				topMax := want - total
++				_ = srcRaw.Control(func(fd uintptr) {
++					for {
++						r1, _, errno := syscall.Syscall(
++							syscall.SYS_READ,
++							fd,
++							uintptr(unsafe.Pointer(&slotBuf[total])),
++							uintptr(topMax),
++						)
++						if errno == syscall.EINTR {
++							continue
++						}
++						if errno == 0 && r1 > 0 {
++							total += int(r1)
++						}
++						return
++					}
++				})
++				runtime.KeepAlive(slotBuf)
++			}
++			outN, err := r.decodeFPGASlotFrames(fpga, nonce, dst, slotOff, slotBuf, total)
++			fpga.eng.arena.ReleaseSlot(slotOff)
++			if outN > 0 || err != nil {
++				return outN, err
++			}
++			continue
++		}
++
++		if srcRaw != nil {
++			stashLen := len(r.rxStash)
++			maxRead := want - stashLen
++			if maxRead < 1 {
++				maxRead = slotCap - stashLen
++			}
++			if maxRead < 1 {
++				return r.readIntoSoftware(nonce, dst, src)
++			}
++			var slotOff uint32
++			var slotBuf []byte
++			var total int
++			var readErr error
++			var slotBusy bool
++
++			rcErr := srcRaw.Read(func(fd uintptr) bool {
++				sOff, sBuf, ok := fpga.eng.arena.TryAcquireSlot()
++				if !ok {
++					slotBusy = true
++					return true
++				}
++				if stashLen > 0 {
++					copy(sBuf[:stashLen], r.rxStash)
++				}
++				for {
++					r1, _, errno := syscall.Syscall(
++						syscall.SYS_READ,
++						fd,
++						uintptr(unsafe.Pointer(&sBuf[stashLen])),
++						uintptr(maxRead),
++					)
++					if errno == syscall.EINTR {
++						continue
++					}
++					if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
++						fpga.eng.arena.ReleaseSlot(sOff)
++						return false
++					}
++					if errno != 0 {
++						fpga.eng.arena.ReleaseSlot(sOff)
++						readErr = errno
++						return true
++					}
++					if r1 == 0 {
++						fpga.eng.arena.ReleaseSlot(sOff)
++						if stashLen > 0 || r.hasPendingLen {
++							readErr = io.ErrUnexpectedEOF
++						} else {
++							readErr = io.EOF
++						}
++						return true
++					}
++					slotOff = sOff
++					slotBuf = sBuf
++					total = stashLen + int(r1)
++					return true
++				}
++			})
++			if slotBusy {
++				return r.readIntoSoftware(nonce, dst, src)
++			}
++			if rcErr != nil {
++				return 0, rcErr
++			}
++			if readErr != nil {
++				return 0, readErr
++			}
++			r.rxStash = r.rxStash[:0]
++			outN, err := r.decodeFPGASlotFrames(fpga, nonce, dst, slotOff, slotBuf, total)
++			fpga.eng.arena.ReleaseSlot(slotOff)
++			if outN > 0 || err != nil {
++				return outN, err
++			}
++			continue
++		}
++
++		stashLen := len(r.rxStash)
++		maxRead := want - stashLen
++		if maxRead < 1 {
++			maxRead = slotCap - stashLen
++		}
++		if cap(r.swBuf) < maxRead {
++			r.swBuf = make([]byte, maxRead)
++		}
++		n, rerr := src.Read(r.swBuf[:maxRead])
++		if n == 0 {
++			if rerr == io.EOF && (stashLen > 0 || r.hasPendingLen) {
++				return 0, io.ErrUnexpectedEOF
++			}
++			return 0, rerr
++		}
++		slotOff, slotBuf, ok := fpga.eng.arena.TryAcquireSlot()
++		if !ok {
++			r.rxStash = append(r.rxStash, r.swBuf[:n]...)
++			return r.readIntoSoftware(nonce, dst, src)
++		}
++		total := copy(slotBuf, r.rxStash)
++		total += copy(slotBuf[total:], r.swBuf[:n])
++		r.rxStash = r.rxStash[:0]
++		outN, err := r.decodeFPGASlotFrames(fpga, nonce, dst, slotOff, slotBuf, total)
++		fpga.eng.arena.ReleaseSlot(slotOff)
++		if outN > 0 || err != nil {
++			return outN, err
++		}
++		if rerr != nil {
++			if rerr == io.EOF && (len(r.rxStash) > 0 || r.hasPendingLen) {
++				return 0, io.ErrUnexpectedEOF
++			}
++			return 0, rerr
++		}
++	}
++}
++
+ func (w *SSArenaWriter) writeChunksPlatform(nonce []byte, src []byte, dst io.Writer, dstRaw syscall.RawConn) (int, error) {
++	if fpga := unwrapFPGAAEAD(w.aead); fpga != nil && !fpga.closed.Load() {
++		return w.writeChunksFPGAArenaAsync(fpga, nonce, src, dst, dstRaw)
++	}
+ 	hw := unwrapHWGCM(w.aead)
+ 	if hw == nil || hw.closed.Load() || hw.dev == nil {
+ 		return w.writeChunksSoftware(nonce, src, dst)
+@@ -168,6 +376,13 @@ func (w *SSArenaWriter) writeFramesFromArena(dst io.Writer, dstRaw syscall.RawCo
+ }
+ 
+ func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
++	if fpga := unwrapFPGAAEAD(r.aead); fpga != nil && !fpga.closed.Load() {
++		if fpga.eng != nil && fpga.eng.arena != nil {
++			_, n, _, err := r.readCoreFPGAArena(fpga, nonce, len(dst), false, dst, src, srcRaw)
++			return n, err
++		}
++		return r.readIntoFPGATransport(fpga, nonce, dst, src)
++	}
+ 	hw := unwrapHWGCM(r.aead)
+ 	if hw == nil || hw.closed.Load() || hw.dev == nil {
+ 		return r.readIntoSoftware(nonce, dst, src)
+diff --git a/third_party/go-zx279133-sec/ss_arena_other.go b/third_party/go-zx279133-sec/ss_arena_other.go
+index 21a6dce..41c8d02 100644
+--- a/third_party/go-zx279133-sec/ss_arena_other.go
++++ b/third_party/go-zx279133-sec/ss_arena_other.go
+@@ -15,3 +15,16 @@ func (w *SSArenaWriter) writeChunksPlatform(nonce []byte, src []byte, dst io.Wri
+ func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader, _ syscall.RawConn) (int, error) {
+ 	return r.readIntoSoftware(nonce, dst, src)
+ }
++
++type fpgaAsyncRXSlot struct{}
++
++func (r *SSArenaReader) readDirectPlatform(nonce []byte, src io.Reader, _ syscall.RawConn) ([]byte, bool, error) {
++	if cap(r.directSWBuf) < 32768 {
++		r.directSWBuf = make([]byte, 32768)
++	}
++	buf := r.directSWBuf[:32768]
++	n, err := r.readIntoSoftware(nonce, buf, src)
++	return buf[:n], false, err
++}
++
++func (r *SSArenaReader) closePlatform() {}
+diff --git a/third_party/go-zx279133-sec/stats.go b/third_party/go-zx279133-sec/stats.go
+index 65f65f6..1528b24 100644
+--- a/third_party/go-zx279133-sec/stats.go
++++ b/third_party/go-zx279133-sec/stats.go
+@@ -261,6 +261,7 @@ func ResetTelemetry() {
+ 	sdkStats.sm4.reset()
+ 	sdkStats.hmac.reset()
+ 	sdkStats.batch.reset()
++	resetFPGATelemetryCounters()
+ }
+ 
+ // RecordOpHW records a hardware-executed operation for external/mock test backends.
+-- 
+2.43.0
+

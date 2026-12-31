@@ -1,0 +1,61 @@
+Copyright 1986-2022 Xilinx, Inc. All Rights Reserved. Copyright 2022-2024 Advanced Micro Devices, Inc. All Rights Reserved.
+---------------------------------------------------------------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2024.2 (lin64) Build 5239630 Fri Nov 08 22:34:34 MST 2024
+| Date         : Thu Dec 31 18:39:18 2026
+| Host         : ubuntu-VMware-Virtual-Platform running 64-bit Ubuntu 24.04.5 LTS
+| Command      : report_clocks -file build/vivado_m8/clocks.rpt
+| Design       : g7615_m4_dual_top
+| Device       : 7a100t-fgg676
+| Speed File   : -1  PRODUCTION 1.23 2018-06-13
+| Design State : Physopt postRoute
+---------------------------------------------------------------------------------------------------------------------------------------------
+
+Clock Report
+
+
+Attributes
+  P: Propagated
+  G: Generated
+  A: Auto-derived
+  R: Renamed
+  V: Virtual
+  I: Inverted
+  S: Pin phase-shifted with Latency mode
+
+Clock         Period(ns)  Waveform(ns)   Attributes  Sources
+gt_refclk     8.000       {0.000 4.000}  P           {refp}
+init_clk      8.000       {0.000 4.000}  P           {u_phy/u_gtp_ch0/RXOUTCLK}
+line_clk      6.400       {0.000 3.200}  P           {u_phy/u_gtp_ch0/TXOUTCLK}
+crypto_clk_u  8.000       {0.000 4.000}  P,G,A       {u_crypto_pll/CLKOUT0}
+pll_fb        8.000       {0.000 4.000}  P,G,A       {u_crypto_pll/CLKFBOUT}
+
+
+====================================================
+Generated Clocks
+====================================================
+
+Generated Clock     : crypto_clk_u
+Master Source       : u_crypto_pll/CLKIN1
+Master Clock        : init_clk
+Multiply By         : 1
+Generated Sources   : {u_crypto_pll/CLKOUT0}
+
+Generated Clock     : pll_fb
+Master Source       : u_crypto_pll/CLKIN1
+Master Clock        : init_clk
+Multiply By         : 1
+Generated Sources   : {u_crypto_pll/CLKFBOUT}
+
+
+
+====================================================
+User Uncertainty
+====================================================
+
+
+
+====================================================
+User Jitter
+====================================================
+
+

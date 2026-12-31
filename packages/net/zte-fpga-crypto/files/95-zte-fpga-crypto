@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Opt-in isolation of conflicting FTTR companion netdevs when zte-fpga-crypto is installed.
+# Upstream ZWRT keeps default mode=olt and companion_fttr_enable=1 untouched.
+
+for f in /etc/modules.d/30-nnp /etc/modules-boot.d/30-nnp; do
+	[ -f "$f" ] || continue
+	if ! grep -q 'companion_fttr_enable=' "$f" 2>/dev/null; then
+		sed -i 's/^nnp$/nnp companion_fttr_enable=0/' "$f" 2>/dev/null || true
+	fi
+done
+
+if uci -q get zte_fttr.global >/dev/null 2>&1; then
+	uci -q set zte_fttr.global.enabled='0'
+	uci -q commit zte_fttr || true
+fi
+
+idx=0
+changed=0
+while uci -q get "network.@device[$idx]" >/dev/null 2>&1; do
+	ports="$(uci -q get "network.@device[$idx].ports" 2>/dev/null || true)"
+	case " $ports " in
+	*" fttr0 "*|*" mini-olt "*)
+		uci -q del_list "network.@device[$idx].ports=fttr0" || true
+		uci -q del_list "network.@device[$idx].ports=mini-olt" || true
+		changed=1
+		;;
+	esac
+	idx=$((idx + 1))
+done
+[ "$changed" = "1" ] && uci -q commit network || true
+exit 0

@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: MIT
+// Milestone 2 unified control & status register bank (shared by 0x88B6 mgmt
+// and future SPI0 slave):
+//   0x0000..0x0020 : M1 compatible (MAGIC_VER = 0xA7E5_0002)
+//   0x0024         : REG_AES_BLOCKS (RO)
+//   0x0028         : REG_CHACHA_BLOCKS (RO)
+//   0x002C         : REG_AUTH_FAIL (RO)
+//   0x0030         : REG_CRYPTO_CAP (RO = 0x0002_0207: AES128|AES256|ChaCha, 512 slots)
+//   0x0100..0x011C : REG_KEY_WR_BUF[0..7] (RW, BE words)
+//   0x0120         : REG_KEY_META (W: [8:0]=key_id, [10:9]=alg, [11]=dir, [12]=valid, [31]=commit)
+//   0x0200         : REG_KAT_CTRL (W: [8:0]=key_id, [9]=decrypt, [10]=has_aad, [11]=has_data, [31]=start)
+//   0x0204..0x020C : REG_KAT_NONCE[0..2]
+//   0x0210..0x021C : REG_KAT_AAD[0..3]
+//   0x0220..0x022C : REG_KAT_DIN[0..3]
+//   0x0230..0x023C : REG_KAT_EXP_TAG[0..3]
+//   0x0240..0x024C : REG_KAT_DOUT[0..3] (RO)
+//   0x0250..0x025C : REG_KAT_TAG_OUT[0..3] (RO)
+//   0x0260         : REG_KAT_STATUS (RO: [0]=busy, [1]=done, [2]=auth_ok)
+`timescale 1ns/1ps
+`default_nettype none
+
+module m2_ctrl_regs (
+    input  wire         clk,
+    input  wire         rst,
+    // Register bus (from m1_frame_engine / future SPI0)
+    input  wire         reg_we,
+    input  wire [15:0]  reg_addr,
+    input  wire [31:0]  reg_wdata,
+    output reg  [31:0]  reg_rdata,
+    // Control outputs
+    output wire         loopback_en,
+    output wire         swap_mac_en,
+    // Status inputs
+    input  wire         gtp_link,
+    input  wire         rx_fifo_ovf_inc,
+    input  wire         tx_fifo_ovf_inc,
+    // Frame stat pulses
+    input  wire         rx_frames_inc,
+    input  wire         tx_frames_inc,
+    input  wire         crc_err_inc,
+    input  wire         ctrl_frames_inc,
+    // Crypto stat pulses
+    input  wire         aes_block_inc,
+    input  wire         chacha_block_inc,
+    input  wire         auth_fail_inc,
+    // Key table write port
+    output reg          kt_wr_en    = 1'b0,
+    output reg  [8:0]   kt_wr_addr  = 9'd0,
+    output reg          kt_wr_valid = 1'b0,
+    output reg          kt_wr_dir   = 1'b0,
+    output reg  [1:0]   kt_wr_alg   = 2'd0,
+    output reg  [255:0] kt_wr_key   = 256'd0,
+    // 1-block KAT mailbox -> aead_engine
+    output reg          kat_cmd_valid    = 1'b0,
+    input  wire         kat_cmd_ready,
+    output reg  [8:0]   kat_cmd_key_id   = 9'd0,
+    output reg          kat_cmd_decrypt  = 1'b0,
+    output wire [95:0]  kat_cmd_nonce,
+    output wire [15:0]  kat_cmd_aad_len,
+    output wire [15:0]  kat_cmd_data_len,
+    output wire [127:0] kat_cmd_exp_tag,
+    output wire         kat_in_valid,
+    input  wire         kat_in_ready,
+    output wire [127:0] kat_in_data,
+    output wire [4:0]   kat_in_bytes,
+    output wire         kat_in_is_aad,
+    output wire         kat_in_last,
+    input  wire         kat_out_valid,
+    output wire         kat_out_ready,
+    input  wire [127:0] kat_out_data,
+    input  wire         kat_done_valid,
+    input  wire [127:0] kat_done_tag,
+    input  wire         kat_done_auth_ok
+);
+    localparam [31:0] MAGIC_VER  = 32'ha7e5_0002;
+    localparam [31:0] CRYPTO_CAP = 32'h0002_0207;
+
+    reg rst_r = 1'b1;
+    always @(posedge clk) rst_r <= rst;
+
+    reg [1:0]  ctrl_cfg      = 2'b11;
+    reg        rx_fifo_ovf   = 1'b0;
+    reg        tx_fifo_ovf   = 1'b0;
+    reg [31:0] rx_frames     = 32'd0;
+    reg [31:0] tx_frames     = 32'd0;
+    reg [31:0] crc_err       = 32'd0;
+    reg [31:0] ctrl_frames   = 32'd0;
+    reg [31:0] scratch       = 32'd0;
+    reg [31:0] aes_blocks    = 32'd0;
+    reg [31:0] chacha_blocks = 32'd0;
+    reg [31:0] auth_fail     = 32'd0;
+
+    // Key write staging buffer
+    reg [31:0] key_buf [0:7];
+
+    // KAT mailbox registers
+    reg [31:0]  kat_nonce_w [0:2];
+    reg [31:0]  kat_aad_w   [0:3];
+    reg [31:0]  kat_din_w   [0:3];
+    reg [31:0]  kat_etag_w  [0:3];
+    reg [127:0] kat_dout_r    = 128'd0;
+    reg [127:0] kat_tag_out_r = 128'd0;
+    reg         kat_has_aad   = 1'b0;
+    reg         kat_has_data  = 1'b0;
+    reg         kat_done_r    = 1'b0;
+    reg         kat_auth_ok_r = 1'b0;
+
+    localparam [1:0] K_IDLE = 2'd0,
+                     K_CMD  = 2'd1,
+                     K_AAD  = 2'd2,
+                     K_DATA = 2'd3;
+    reg [1:0] k_state = K_IDLE;
+    reg       k_wait_done = 1'b0;
+
+    // 1-cycle pre-decoded write stage for high-fanout crypto key/KAT registers
+    reg [31:0] wd_kb0_r = 32'd0, wd_kb1_r = 32'd0;
+    reg [12:0] wd_km_r  = 13'd0;
+    reg [31:0] wd_non_r = 32'd0, wd_aad_r = 32'd0, wd_din_r = 32'd0, wd_et_r = 32'd0;
+    reg [7:0]  we_key_buf   = 8'd0;
+    reg        we_key_meta  = 1'b0;
+    reg [2:0]  we_kat_nonce = 3'd0;
+    reg [3:0]  we_kat_aad   = 4'd0;
+    reg [3:0]  we_kat_din   = 4'd0;
+    reg [3:0]  we_kat_etag  = 4'd0;
+
+    assign loopback_en = ctrl_cfg[0];
+    assign swap_mac_en = ctrl_cfg[1];
+
+    assign kat_cmd_nonce    = {kat_nonce_w[0], kat_nonce_w[1], kat_nonce_w[2]};
+    assign kat_cmd_aad_len  = kat_has_aad  ? 16'd16 : 16'd0;
+    assign kat_cmd_data_len = kat_has_data ? 16'd16 : 16'd0;
+    assign kat_cmd_exp_tag  = {kat_etag_w[0], kat_etag_w[1], kat_etag_w[2], kat_etag_w[3]};
+
+    assign kat_in_valid  = (k_state == K_AAD) || (k_state == K_DATA);
+    assign kat_in_data   = (k_state == K_AAD) ?
+                           {kat_aad_w[0], kat_aad_w[1], kat_aad_w[2], kat_aad_w[3]} :
+                           {kat_din_w[0], kat_din_w[1], kat_din_w[2], kat_din_w[3]};
+    assign kat_in_bytes  = 5'd16;
+    assign kat_in_is_aad = (k_state == K_AAD);
+    assign kat_in_last   = 1'b1;
+    assign kat_out_ready = 1'b1;
+
+    wire clear_stats = reg_we && (reg_addr == 16'h0004) && reg_wdata[31];
+
+    // 2-stage read mux: Stage 1 registers 4-bit-indexed low/high banks (breaks 7-LUT line_clk path)
+    reg [31:0] rd_low_r    = 32'd0;
+    reg [31:0] rd_hi_r     = 32'd0;
+    reg        rd_lo_sel_r = 1'b0;
+    reg        rd_hi_sel_r = 1'b0;
+
+    always @(posedge clk) begin
+        rd_lo_sel_r <= (reg_addr[15:6] == 10'h000) && (reg_addr[1:0] == 2'b00);
+        rd_hi_sel_r <= (reg_addr[15:6] == 10'h009) && (reg_addr[1:0] == 2'b00);
+        case (reg_addr[5:2])
+            4'h0: rd_low_r <= MAGIC_VER;
+            4'h1: rd_low_r <= {30'd0, ctrl_cfg};
+            4'h2: rd_low_r <= {29'd0, tx_fifo_ovf, rx_fifo_ovf, gtp_link};
+            4'h4: rd_low_r <= rx_frames;
+            4'h5: rd_low_r <= tx_frames;
+            4'h6: rd_low_r <= crc_err;
+            4'h7: rd_low_r <= ctrl_frames;
+            4'h8: rd_low_r <= scratch;
+            4'h9: rd_low_r <= aes_blocks;
+            4'ha: rd_low_r <= chacha_blocks;
+            4'hb: rd_low_r <= auth_fail;
+            4'hc: rd_low_r <= CRYPTO_CAP;
+            default: rd_low_r <= 32'd0;
+        endcase
+        case (reg_addr[5:2])
+            4'h0: rd_hi_r <= kat_dout_r[127:96];
+            4'h1: rd_hi_r <= kat_dout_r[95:64];
+            4'h2: rd_hi_r <= kat_dout_r[63:32];
+            4'h3: rd_hi_r <= kat_dout_r[31:0];
+            4'h4: rd_hi_r <= kat_tag_out_r[127:96];
+            4'h5: rd_hi_r <= kat_tag_out_r[95:64];
+            4'h6: rd_hi_r <= kat_tag_out_r[63:32];
+            4'h7: rd_hi_r <= kat_tag_out_r[31:0];
+            4'h8: rd_hi_r <= {29'd0, kat_auth_ok_r, kat_done_r, k_wait_done};
+            default: rd_hi_r <= 32'd0;
+        endcase
+    end
+
+    always @(*) begin
+        if (rd_lo_sel_r)      reg_rdata = rd_low_r;
+        else if (rd_hi_sel_r) reg_rdata = rd_hi_r;
+        else                  reg_rdata = 32'd0;
+    end
+
+    always @(posedge clk) begin
+        if (rst_r) begin
+            ctrl_cfg        <= 2'b11;
+            rx_fifo_ovf     <= 1'b0;
+            tx_fifo_ovf     <= 1'b0;
+            rx_frames       <= 32'd0;
+            tx_frames       <= 32'd0;
+            crc_err         <= 32'd0;
+            ctrl_frames     <= 32'd0;
+            scratch         <= 32'd0;
+            aes_blocks      <= 32'd0;
+            chacha_blocks   <= 32'd0;
+            auth_fail       <= 32'd0;
+            kt_wr_en        <= 1'b0;
+            kat_cmd_valid   <= 1'b0;
+            kat_done_r      <= 1'b0;
+            kat_auth_ok_r   <= 1'b0;
+            k_state         <= K_IDLE;
+            k_wait_done     <= 1'b0;
+            we_key_buf      <= 8'd0;
+            we_key_meta     <= 1'b0;
+            we_kat_nonce    <= 3'd0;
+            we_kat_aad      <= 4'd0;
+            we_kat_din      <= 4'd0;
+            we_kat_etag     <= 4'd0;
+        end else begin
+            kt_wr_en      <= 1'b0;
+            kat_cmd_valid <= 1'b0;
+            we_key_buf    <= 8'd0;
+            we_key_meta   <= 1'b0;
+            we_kat_nonce  <= 3'd0;
+            we_kat_aad    <= 4'd0;
+            we_kat_din    <= 4'd0;
+            we_kat_etag   <= 4'd0;
+
+            if (reg_we) begin
+                case (reg_addr)
+                    16'h0004: ctrl_cfg <= reg_wdata[1:0];
+                    16'h0020: scratch  <= reg_wdata;
+                    16'h0100: we_key_buf[0] <= 1'b1;
+                    16'h0104: we_key_buf[1] <= 1'b1;
+                    16'h0108: we_key_buf[2] <= 1'b1;
+                    16'h010c: we_key_buf[3] <= 1'b1;
+                    16'h0110: we_key_buf[4] <= 1'b1;
+                    16'h0114: we_key_buf[5] <= 1'b1;
+                    16'h0118: we_key_buf[6] <= 1'b1;
+                    16'h011c: we_key_buf[7] <= 1'b1;
+                    16'h0120: if (reg_wdata[31]) we_key_meta <= 1'b1;
+                    16'h0200: begin
+                        if (reg_wdata[31] && !k_wait_done && (k_state == K_IDLE)) begin
+                            kat_cmd_key_id  <= reg_wdata[8:0];
+                            kat_cmd_decrypt <= reg_wdata[9];
+                            kat_has_aad     <= reg_wdata[10];
+                            kat_has_data    <= reg_wdata[11];
+                            kat_done_r      <= 1'b0;
+                            kat_auth_ok_r   <= 1'b0;
+                            k_wait_done     <= 1'b1;
+                            k_state         <= K_CMD;
+                        end
+                    end
+                    16'h0204: we_kat_nonce[0] <= 1'b1;
+                    16'h0208: we_kat_nonce[1] <= 1'b1;
+                    16'h020c: we_kat_nonce[2] <= 1'b1;
+                    16'h0210: we_kat_aad[0]   <= 1'b1;
+                    16'h0214: we_kat_aad[1]   <= 1'b1;
+                    16'h0218: we_kat_aad[2]   <= 1'b1;
+                    16'h021c: we_kat_aad[3]   <= 1'b1;
+                    16'h0220: we_kat_din[0]   <= 1'b1;
+                    16'h0224: we_kat_din[1]   <= 1'b1;
+                    16'h0228: we_kat_din[2]   <= 1'b1;
+                    16'h022c: we_kat_din[3]   <= 1'b1;
+                    16'h0230: we_kat_etag[0]  <= 1'b1;
+                    16'h0234: we_kat_etag[1]  <= 1'b1;
+                    16'h0238: we_kat_etag[2]  <= 1'b1;
+                    16'h023c: we_kat_etag[3]  <= 1'b1;
+                    default: ;
+                endcase
+            end
+
+            if (we_key_meta)
+                kt_wr_en <= 1'b1;
+
+            // KAT mailbox FSM
+            case (k_state)
+                K_CMD: begin
+                    if (kat_cmd_ready) begin
+                        kat_cmd_valid <= 1'b1;
+                        if (kat_has_aad)       k_state <= K_AAD;
+                        else if (kat_has_data) k_state <= K_DATA;
+                        else                   k_state <= K_IDLE;
+                    end
+                end
+                K_AAD: begin
+                    if (kat_in_ready)
+                        k_state <= kat_has_data ? K_DATA : K_IDLE;
+                end
+                K_DATA: begin
+                    if (kat_in_ready)
+                        k_state <= K_IDLE;
+                end
+                default: ;
+            endcase
+
+            if (kat_out_valid)
+                kat_dout_r <= kat_out_data;
+            if (kat_done_valid) begin
+                kat_tag_out_r <= kat_done_tag;
+                kat_auth_ok_r <= kat_done_auth_ok;
+                kat_done_r    <= 1'b1;
+                k_wait_done   <= 1'b0;
+            end
+
+            // Stats
+            if (clear_stats) begin
+                rx_fifo_ovf   <= rx_fifo_ovf_inc;
+                tx_fifo_ovf   <= tx_fifo_ovf_inc;
+                rx_frames     <= rx_frames_inc    ? 32'd1 : 32'd0;
+                tx_frames     <= tx_frames_inc    ? 32'd1 : 32'd0;
+                crc_err       <= crc_err_inc      ? 32'd1 : 32'd0;
+                ctrl_frames   <= ctrl_frames_inc  ? 32'd1 : 32'd0;
+                aes_blocks    <= aes_block_inc    ? 32'd1 : 32'd0;
+                chacha_blocks <= chacha_block_inc ? 32'd1 : 32'd0;
+                auth_fail     <= auth_fail_inc    ? 32'd1 : 32'd0;
+            end else begin
+                if (rx_fifo_ovf_inc)  rx_fifo_ovf   <= 1'b1;
+                if (tx_fifo_ovf_inc)  tx_fifo_ovf   <= 1'b1;
+                if (rx_frames_inc)    rx_frames     <= rx_frames     + 32'd1;
+                if (tx_frames_inc)    tx_frames     <= tx_frames     + 32'd1;
+                if (crc_err_inc)      crc_err       <= crc_err       + 32'd1;
+                if (ctrl_frames_inc)  ctrl_frames   <= ctrl_frames   + 32'd1;
+                if (aes_block_inc)    aes_blocks    <= aes_blocks    + 32'd1;
+                if (chacha_block_inc) chacha_blocks <= chacha_blocks + 32'd1;
+                if (auth_fail_inc)    auth_fail     <= auth_fail     + 32'd1;
+            end
+        end
+    end
+    // Reset-free per-bank write-data staging (max fanout 4 FFs/bit; un-mergeable by Yosys opt_merge)
+    always @(posedge clk) begin
+        if (reg_we && (reg_addr[9:4] == 6'h10)) wd_kb0_r <= reg_wdata;
+        if (reg_we && (reg_addr[9:4] == 6'h11)) wd_kb1_r <= reg_wdata;
+        if (reg_we && (reg_addr[9:4] == 6'h12)) wd_km_r  <= reg_wdata[12:0];
+        if (reg_we && (reg_addr[9:4] == 6'h20)) wd_non_r <= reg_wdata;
+        if (reg_we && (reg_addr[9:4] == 6'h21)) wd_aad_r <= reg_wdata;
+        if (reg_we && (reg_addr[9:4] == 6'h22)) wd_din_r <= reg_wdata;
+        if (reg_we && (reg_addr[9:4] == 6'h23)) wd_et_r  <= reg_wdata;
+
+        if (we_key_buf[0])   key_buf[0]     <= wd_kb0_r;
+        if (we_key_buf[1])   key_buf[1]     <= wd_kb0_r;
+        if (we_key_buf[2])   key_buf[2]     <= wd_kb0_r;
+        if (we_key_buf[3])   key_buf[3]     <= wd_kb0_r;
+        if (we_key_buf[4])   key_buf[4]     <= wd_kb1_r;
+        if (we_key_buf[5])   key_buf[5]     <= wd_kb1_r;
+        if (we_key_buf[6])   key_buf[6]     <= wd_kb1_r;
+        if (we_key_buf[7])   key_buf[7]     <= wd_kb1_r;
+        if (we_kat_nonce[0]) kat_nonce_w[0] <= wd_non_r;
+        if (we_kat_nonce[1]) kat_nonce_w[1] <= wd_non_r;
+        if (we_kat_nonce[2]) kat_nonce_w[2] <= wd_non_r;
+        if (we_kat_aad[0])   kat_aad_w[0]   <= wd_aad_r;
+        if (we_kat_aad[1])   kat_aad_w[1]   <= wd_aad_r;
+        if (we_kat_aad[2])   kat_aad_w[2]   <= wd_aad_r;
+        if (we_kat_aad[3])   kat_aad_w[3]   <= wd_aad_r;
+        if (we_kat_din[0])   kat_din_w[0]   <= wd_din_r;
+        if (we_kat_din[1])   kat_din_w[1]   <= wd_din_r;
+        if (we_kat_din[2])   kat_din_w[2]   <= wd_din_r;
+        if (we_kat_din[3])   kat_din_w[3]   <= wd_din_r;
+        if (we_kat_etag[0])  kat_etag_w[0]  <= wd_et_r;
+        if (we_kat_etag[1])  kat_etag_w[1]  <= wd_et_r;
+        if (we_kat_etag[2])  kat_etag_w[2]  <= wd_et_r;
+        if (we_kat_etag[3])  kat_etag_w[3]  <= wd_et_r;
+        if (we_key_meta) begin
+            kt_wr_addr  <= wd_km_r[8:0];
+            kt_wr_alg   <= wd_km_r[10:9];
+            kt_wr_dir   <= wd_km_r[11];
+            kt_wr_valid <= wd_km_r[12];
+            kt_wr_key   <= {key_buf[0], key_buf[1], key_buf[2], key_buf[3],
+                            key_buf[4], key_buf[5], key_buf[6], key_buf[7]};
+        end
+    end
+endmodule
+
+`default_nettype wire

@@ -1,0 +1,12 @@
+build/
+.Xil/
+*.jou
+*.log
+*.str
+*.dcp
+*.bit
+*.vcd
+*.fst
+__pycache__/
+*.pyc
+.DS_Store

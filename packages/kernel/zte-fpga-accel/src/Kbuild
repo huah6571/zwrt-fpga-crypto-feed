@@ -1,0 +1,3 @@
+obj-m += zte-fpga-accel.o
+zte-fpga-accel-y := zte_fpga_accel.o
+ccflags-y += -I$(ZTE_NPU_INC) -I$(src)/include -Wframe-larger-than=512
