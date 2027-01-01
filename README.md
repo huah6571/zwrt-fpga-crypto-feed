@@ -8,6 +8,12 @@ Open-source external OpenWrt / [ZWRT](https://github.com/fxfall/ZWRT) feed and f
 > - Zero driver logic embedded inside `package/kernel/nnp/src/` — `kmod-zte-fpga-accel` is a standalone out-of-tree kernel module binding through a minimal RCU-safe `EXPORT_SYMBOL_GPL` hook (`nnp_fpga_ext.h`).
 > - Full SystemVerilog RTL, Vivado 2024.2 reproducible build flow, testbenches, KAT vectors, and Go proxy SDK included.
 
+> [!WARNING]
+> **Hardware Revision Compatibility / 硬件批次兼容性说明 (Xilinx vs. Pango 紫光同创)**
+> - **Supported / 已支持**：ZX279132 boards (**G7615v1 / G100**) equipped with **Xilinx Artix-7 `XC7A100T-2FGG676`** (stock firmware uses `fpga_firmware.bin`).
+> - **Not Yet Supported / 暂不支持**：Hardware revisions equipped with **Pango Micro (紫光同创) Logos-2 `PG2L100H` / `PG2L50H`** (stock firmware uses `fpga_firmware_zg.bin` or `fpga_firmware_zg_5.bin`). Bitstreams are **not** interchangeable between Xilinx 7-Series and Pango Logos-2.
+> - **Safety & Porting**：The loader verifies the Xilinx sync word (`0xAA995566`) and `XC7A100T` IDCODE (`0x03631093`) before streaming. All core AEAD & Mode A/B logic (`rtl/crypto/`, `rtl/mode_a/`, `rtl/mode_b/`, `rtl/ctrl/`) is standard vendor-neutral SystemVerilog — community ports to `PG2L100H` only need to adapt `rtl/phy/` (Pango HSST SerDes + PLL + pin constraints) in Pango Design Suite (PDS).
+
 ---
 
 ## Hardware Architecture & Silicon Signoff (M8 · Vivado 2024.2)
