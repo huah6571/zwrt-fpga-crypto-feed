@@ -6,7 +6,7 @@
 for f in /etc/modules.d/30-nnp /etc/modules-boot.d/30-nnp; do
 	[ -f "$f" ] || continue
 	if ! grep -q 'companion_fttr_enable=' "$f" 2>/dev/null; then
-		sed -i 's/^nnp$/nnp companion_fttr_enable=0/' "$f" 2>/dev/null || true
+		sed -i 's/^nnp\([[:space:]].*\)\?$/& companion_fttr_enable=0/' "$f" 2>/dev/null || true
 	fi
 done
 
@@ -29,4 +29,16 @@ while uci -q get "network.@device[$idx]" >/dev/null 2>&1; do
 	idx=$((idx + 1))
 done
 [ "$changed" = "1" ] && uci -q commit network || true
+
+if [ -r /etc/config/luci ]; then
+	lchanged=0
+	list="$(uci -q get luci.main.iface_patterns_ignore 2>/dev/null || true)"
+	for pat in '^fpga0$' '^fttr0$' '^mini-olt$'; do
+		case " $list " in
+		*" $pat "*) ;;
+		*) uci -q add_list "luci.main.iface_patterns_ignore=$pat" && lchanged=1 ;;
+		esac
+	done
+	[ "$lchanged" = "1" ] && uci -q commit luci || true
+fi
 exit 0

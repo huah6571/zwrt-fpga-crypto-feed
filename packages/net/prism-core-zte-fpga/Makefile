@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=prism-core-zte-fpga
-PKG_VERSION:=2.1.0
-PKG_RELEASE:=1
+PKG_VERSION:=2.2.0
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-3.0-or-later
 
 STRIP:=:
@@ -17,14 +17,14 @@ define Download/mihomo-fpga
   FILE:=mihomo-linux-arm64-v$(PKG_VERSION).gz
   URL:=$(RELEASE_URL)
   URL_FILE:=mihomo-linux-arm64.gz
-  HASH:=31c4b01b263224b9f7bafa3f8d6ae22b7da4c074e95256e26d51534ebaf80d8a
+  HASH:=c334cb5be3f57e8d79f252e8f916518ecf4d0dc1112d4d2a2ec0b0d98f1868a4
 endef
 
 define Download/singbox-fpga
   FILE:=sing-box-linux-arm64-v$(PKG_VERSION).gz
   URL:=$(RELEASE_URL)
   URL_FILE:=sing-box-linux-arm64.gz
-  HASH:=560e19126d251deac194257e236e69775d63942aa7daf75e601e66a893ad8e2e
+  HASH:=93f1f944d159400f920b95325202a2b51acb91d1141177f3f354032726db000e
 endef
 
 define Package/prism-core-mihomo-fpga

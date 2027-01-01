@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fpga-crypto
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=MIT
 
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files $(CURDIR)/../../../firmware
@@ -66,7 +66,7 @@ define Package/zte-fpga-crypto/prerm
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 for f in /etc/modules.d/30-nnp /etc/modules-boot.d/30-nnp; do
 	[ -f "$$f" ] || continue
-	sed -i 's/^nnp companion_fttr_enable=0$$/nnp/' "$$f" 2>/dev/null || true
+	sed -i 's/[[:space:]]*companion_fttr_enable=0//g' "$$f" 2>/dev/null || true
 done
 exit 0
 endef

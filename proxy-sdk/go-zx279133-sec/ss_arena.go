@@ -514,6 +514,7 @@ func (r *SSArenaReader) decodeSlotFrames(
 	total int,
 	submit arenaBatchSubmitFn,
 	recordTelemetry bool,
+	largeFn func(pos, end uint32) (int, bool, error),
 ) (outN int, err error) {
 	ops := unsafe.Slice((*Op)(unsafe.Pointer(&slotBuf[0])), 2)
 	pos := uint32(ssRxDataBase)
@@ -562,6 +563,11 @@ func (r *SSArenaReader) decodeSlotFrames(
 		pLen := r.pendingLen
 		need := uint32(pLen + gcmTagSize)
 		if end-pos < need {
+			if outN == 0 && largeFn != nil && need > uint32(len(slotBuf)-ssRxDataBase) {
+				if ln, handled, lerr := largeFn(pos, end); handled {
+					return ln, lerr
+				}
+			}
 			break
 		}
 		// Avoid overflowing dst into plainStash once we already produced >= 1 frame.
@@ -762,4 +768,13 @@ func (r *SSArenaReader) readIntoSoftware(nonce []byte, dst []byte, src io.Reader
 		}
 		return n, nil
 	}
+}
+
+// IsFPGA reports whether this reader is bound to an active Artix-7 FPGA AEAD.
+func (r *SSArenaReader) IsFPGA() bool {
+	if r == nil || r.aead == nil {
+		return false
+	}
+	fpga := unwrapFPGAAEAD(r.aead)
+	return fpga != nil && !fpga.closed.Load()
 }

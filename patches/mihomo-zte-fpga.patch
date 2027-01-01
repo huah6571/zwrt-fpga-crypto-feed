@@ -1,4 +1,4 @@
-From 6b482c775b1d86e0093a84fcfc521f7872fe1636 Mon Sep 17 00:00:00 2001
+From 9fe7b361a17dd85f80a8807227dd580d918827e5 Mon Sep 17 00:00:00 2001
 From: huah6571 <24620648+huah6571@users.noreply.github.com>
 Date: Thu, 31 Dec 2026 20:39:40 +0800
 Subject: [PATCH] zxsec: add ZX279132 Artix-7 FPGA 125MHz Mode B zero-copy
@@ -15,9 +15,9 @@ ZX279132 (G7615 V1) via /dev/zte-fpga-crypto 1 MiB zero-copy mmap Arena:
 
 Signed-off-by: huah6571 <24620648+huah6571@users.noreply.github.com>
 ---
- hub/zxsec_aead.go                             |  167 ++-
+ hub/zxsec_aead.go                             |  172 ++-
  hub/zxsec_fpga_test.go                        |  426 ++++++
- hub/zxsec_ss_fastpath.go                      |   83 +-
+ hub/zxsec_ss_fastpath.go                      |   79 +-
  hub/zxsec_state.go                            |   32 +-
  hub/zxsec_tls_direct.go                       |  138 +-
  hub/zxsec_vmess.go                            |   10 +-
@@ -32,8 +32,7 @@ Signed-off-by: huah6571 <24620648+huah6571@users.noreply.github.com>
  .../go-zx279133-sec/fpga_transport_other.go   |    8 +
  third_party/go-zx279133-sec/fpga_wire.go      |  309 +++++
  third_party/go-zx279133-sec/hooks.go          |    9 +
- .../go-zx279133-sec/npu_tun_v2_test.go        |   14 +-
- third_party/go-zx279133-sec/ss_arena.go       |  151 +++
+ third_party/go-zx279133-sec/ss_arena.go       |  160 +++
  third_party/go-zx279133-sec/ss_arena_linux.go |  215 +++
  third_party/go-zx279133-sec/ss_arena_other.go |   13 +
  third_party/go-zx279133-sec/stats.go          |    1 +
@@ -42,7 +41,7 @@ Signed-off-by: huah6571 <24620648+huah6571@users.noreply.github.com>
  transport/sudoku/crypto/record_conn.go        |    4 +-
  transport/vless/encryption/common.go          |    2 +-
  transport/vmess/conn.go                       |   17 +-
- 27 files changed, 5762 insertions(+), 59 deletions(-)
+ 26 files changed, 5754 insertions(+), 63 deletions(-)
  create mode 100644 hub/zxsec_fpga_test.go
  create mode 100644 third_party/go-zx279133-sec/fpga_arena_batch.go
  create mode 100644 third_party/go-zx279133-sec/fpga_arena_linux.go
@@ -56,7 +55,7 @@ Signed-off-by: huah6571 <24620648+huah6571@users.noreply.github.com>
  create mode 100644 third_party/go-zx279133-sec/fpga_wire.go
 
 diff --git a/hub/zxsec_aead.go b/hub/zxsec_aead.go
-index fe79251..3278127 100644
+index fe79251..3f35c58 100644
 --- a/hub/zxsec_aead.go
 +++ b/hub/zxsec_aead.go
 @@ -24,6 +24,8 @@ import (
@@ -153,7 +152,7 @@ index fe79251..3278127 100644
  	}
  	if backend != nil {
  		info := backend.Info()
-@@ -343,27 +356,84 @@ func isZXSecBusyErr(err error) bool {
+@@ -343,27 +356,89 @@ func isZXSecBusyErr(err error) bool {
  
  // allocTrackedZXSecAESGCM attempts to allocate a hardware-backed AES-GCM session.
  // On unavailability or ENOSPC it falls back to stdlib AES-GCM without failing.
@@ -219,8 +218,13 @@ index fe79251..3278127 100644
 -	if hwErr != nil || !gotHW || rawAEAD == nil {
 +	// Policy "all" -> 100% Artix-7 FPGA primary; Policy "auto" -> 50/50 connection-pair
 +	// hardware striping across BTTL SEC Arena and Artix-7 FPGA Arena (2 AEADs = TX+RX pair).
++	secQueues := len(zx279133sec.DefaultPoolQueueIDs())
++	if secQueues < 1 {
++		secQueues = 1
++	}
++	pairSeq := (zxsecAESStripeSeq.Add(1) - 1) >> 1
 +	stripeFPGA := canFPGA && (zx279133sec.PreferFPGAForAES() ||
-+		(backend != nil && ((zxsecAESStripeSeq.Add(1)-1)&2) != 0))
++		(backend != nil && (pairSeq%uint64(secQueues+1)) == uint64(secQueues)))
 +	if stripeFPGA {
 +		if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
 +			return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
@@ -244,7 +248,7 @@ index fe79251..3278127 100644
  		if rawAEAD != nil {
  			return rawAEAD, false, nil
  		}
-@@ -371,15 +441,13 @@ func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error
+@@ -371,15 +446,13 @@ func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error
  		return sw, false, swErr
  	}
  
@@ -266,7 +270,7 @@ index fe79251..3278127 100644
  }
  
  // newTrackedZXSecAESGCM implements zx279133sec.NewAESGCMHook for Shadowsocks / VMess / AEAD callers.
-@@ -579,6 +647,13 @@ func (t *trackedZXSecAEAD) Close() error {
+@@ -579,6 +652,13 @@ func (t *trackedZXSecAEAD) Close() error {
  	return nil
  }
  
@@ -280,7 +284,7 @@ index fe79251..3278127 100644
  func (t *trackedZXSecAEAD) SealArenaBatch(items []zx279133sec.AEADBatchItem) error {
  	if t == nil || t.AEAD == nil {
  		return zx279133sec.ErrInvalidArg
-@@ -682,6 +757,30 @@ func (tr *zxsecConnAEADTracker) newAEAD(key []byte) (cipher.AEAD, error) {
+@@ -682,6 +762,30 @@ func (tr *zxsecConnAEADTracker) newAEAD(key []byte) (cipher.AEAD, error) {
  	return aead, nil
  }
  
@@ -311,7 +315,7 @@ index fe79251..3278127 100644
  func (tr *zxsecConnAEADTracker) closeAll() {
  	if tr == nil {
  		return
-@@ -779,28 +878,37 @@ type zxsecSSMethod struct {
+@@ -779,28 +883,37 @@ type zxsecSSMethod struct {
  	base            shadowsocks.Method
  	elemType        reflect.Type
  	ctorFieldOffset uintptr
@@ -357,7 +361,7 @@ index fe79251..3278127 100644
  		return fallback
  	}
  	baseMethod, ok := fallback.(shadowsocks.Method)
-@@ -822,6 +930,7 @@ func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback
+@@ -822,6 +935,7 @@ func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback
  		base:            baseMethod,
  		elemType:        elemType,
  		ctorFieldOffset: ctorField.Offset,
@@ -365,7 +369,7 @@ index fe79251..3278127 100644
  	}
  }
  
-@@ -830,7 +939,11 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
+@@ -830,7 +944,11 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
  	clonedPtr := reflect.New(m.elemType)
  	clonedPtr.Elem().Set(origVal)
  	ctorPtr := (*ssAEADConstructorFunc)(unsafe.Add(clonedPtr.UnsafePointer(), m.ctorFieldOffset))
@@ -378,7 +382,7 @@ index fe79251..3278127 100644
  	if out, ok := clonedPtr.Interface().(shadowsocks.Method); ok {
  		return out
  	}
-@@ -838,7 +951,7 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
+@@ -838,7 +956,7 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
  }
  
  func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
@@ -387,7 +391,7 @@ index fe79251..3278127 100644
  		return m.base.DialConn(conn, destination)
  	}
  	tr := &zxsecConnAEADTracker{}
-@@ -852,7 +965,7 @@ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Co
+@@ -852,7 +970,7 @@ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Co
  }
  
  func (m *zxsecSSMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
@@ -829,10 +833,10 @@ index 0000000..ec795d4
 +	}
 +}
 diff --git a/hub/zxsec_ss_fastpath.go b/hub/zxsec_ss_fastpath.go
-index bf206ea..8a4e27d 100644
+index 893236f..9d25f6f 100644
 --- a/hub/zxsec_ss_fastpath.go
 +++ b/hub/zxsec_ss_fastpath.go
-@@ -35,12 +35,16 @@ type zxsecSSFastConn struct {
+@@ -35,14 +35,16 @@ type zxsecSSFastConn struct {
  	rxMu     sync.Mutex
  	rxReady  bool
  	rxFailed bool
@@ -840,6 +844,8 @@ index bf206ea..8a4e27d 100644
 -	rxNonce  []byte
 -	rxSrc    io.Reader
 -	rxSrcRaw syscall.RawConn
+-
+-	readWaitOptions singNet.ReadWaitOptions
 +	rxArena    *zx279133sec.SSArenaReader
 +	rxNonce    []byte
 +	rxSrc      io.Reader
@@ -853,22 +859,21 @@ index bf206ea..8a4e27d 100644
  func newZXSecSSFastConn(ssConn net.Conn, tr *zxsecConnAEADTracker) net.Conn {
  	base := &zxsecTrackedConn{
  		ExtendedConn: N.NewExtendedConn(ssConn),
-@@ -301,3 +305,74 @@ func (c *zxsecSSFastConn) ReadBuffer(buffer *buf.Buffer) error {
- 	}
- 	return err
+@@ -305,7 +307,9 @@ func (c *zxsecSSFastConn) ReadBuffer(buffer *buf.Buffer) error {
  }
-+
-+func (c *zxsecSSFastConn) InitializeReadWaiter(options singNet.ReadWaitOptions) (needCopy bool) {
+ 
+ func (c *zxsecSSFastConn) InitializeReadWaiter(options singNet.ReadWaitOptions) (needCopy bool) {
+-	c.readWaitOptions = options
 +	c.rxMu.Lock()
 +	c.rxWaitOpts = options
 +	c.rxMu.Unlock()
-+	return false
-+}
-+
-+func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
-+	c.rxMu.Lock()
-+	defer c.rxMu.Unlock()
-+
+ 	return false
+ }
+ 
+@@ -313,24 +317,61 @@ func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
+ 	c.rxMu.Lock()
+ 	defer c.rxMu.Unlock()
+ 
 +	if c.rxArena != nil {
 +		c.rxArena.ReleaseHeldOutSlot()
 +	}
@@ -877,43 +882,71 @@ index bf206ea..8a4e27d 100644
 +		c.rxHoldErr = nil
 +		return nil, err
 +	}
-+	if !c.rxReady && !c.tryBindRXLocked() {
-+		b := c.rxWaitOpts.NewBuffer()
-+		if err := c.ExtendedConn.ReadBuffer(b); err != nil {
-+			b.Release()
+ 	if !c.rxReady && !c.tryBindRXLocked() {
+-		buffer := c.readWaitOptions.NewBuffer()
++		buffer := c.rxWaitOpts.NewBuffer()
+ 		n, err := c.raw.Read(buffer.FreeBytes())
+ 		if err == nil {
+ 			c.tryBindRXLocked()
+ 		}
+ 		if n > 0 {
+ 			buffer.Extend(n)
+-			c.readWaitOptions.PostReturn(buffer)
++			c.rxWaitOpts.PostReturn(buffer)
+ 			return buffer, nil
+ 		}
+ 		buffer.Release()
+ 		return nil, err
+ 	}
+ 
++	if c.rxArena.IsFPGA() {
++		plainSlice, zc, err := c.rxArena.ReadDirectSlice(c.rxNonce, c.rxSrc, c.rxSrcRaw)
++		if len(plainSlice) == 0 {
++			if zc {
++				c.rxArena.ReleaseHeldOutSlot()
++			}
++			if err == nil {
++				err = io.EOF
++			}
 +			return nil, err
 +		}
-+		c.rxWaitOpts.PostReturn(b)
-+		c.tryBindRXLocked()
-+		return b, nil
-+	}
-+	plainSlice, zc, err := c.rxArena.ReadDirectSlice(c.rxNonce, c.rxSrc, c.rxSrcRaw)
-+	if len(plainSlice) == 0 {
++		if err != nil {
++			c.rxHoldErr = err
++		}
++		if zc && !c.rxWaitOpts.NeedHeadroom() {
++			return buf.As(plainSlice), nil
++		}
++		b := buf.NewSize(c.rxWaitOpts.FrontHeadroom + len(plainSlice) + c.rxWaitOpts.RearHeadroom)
++		if c.rxWaitOpts.FrontHeadroom > 0 {
++			b.Resize(c.rxWaitOpts.FrontHeadroom, 0)
++		}
++		_, _ = b.Write(plainSlice)
 +		if zc {
 +			c.rxArena.ReleaseHeldOutSlot()
 +		}
-+		if err == nil {
-+			err = io.EOF
-+		}
-+		return nil, err
++		c.rxWaitOpts.PostReturn(b)
++		return b, nil
 +	}
-+	if err != nil {
-+		c.rxHoldErr = err
-+	}
-+	if zc && !c.rxWaitOpts.NeedHeadroom() {
-+		return buf.As(plainSlice), nil
-+	}
-+	b := buf.NewSize(c.rxWaitOpts.FrontHeadroom + len(plainSlice) + c.rxWaitOpts.RearHeadroom)
-+	if c.rxWaitOpts.FrontHeadroom > 0 {
-+		b.Resize(c.rxWaitOpts.FrontHeadroom, 0)
-+	}
-+	_, _ = b.Write(plainSlice)
-+	if zc {
-+		c.rxArena.ReleaseHeldOutSlot()
-+	}
-+	c.rxWaitOpts.PostReturn(b)
-+	return b, nil
-+}
++
+ 	const ssFastReadSize = 65536
+-	buffer := buf.NewSize(c.readWaitOptions.FrontHeadroom + ssFastReadSize + c.readWaitOptions.RearHeadroom)
+-	buffer.Resize(c.readWaitOptions.FrontHeadroom, 0)
++	buffer := buf.NewSize(c.rxWaitOpts.FrontHeadroom + ssFastReadSize + c.rxWaitOpts.RearHeadroom)
++	buffer.Resize(c.rxWaitOpts.FrontHeadroom, 0)
+ 	dst := buffer.FreeBytes()
+ 	if len(dst) > ssFastReadSize {
+ 		dst = dst[:ssFastReadSize]
+@@ -338,9 +379,23 @@ func (c *zxsecSSFastConn) WaitReadBuffer() (*buf.Buffer, error) {
+ 	n, err := c.rxArena.ReadInto(c.rxNonce, dst, c.rxSrc, c.rxSrcRaw)
+ 	if n > 0 {
+ 		buffer.Extend(n)
+-		c.readWaitOptions.PostReturn(buffer)
++		c.rxWaitOpts.PostReturn(buffer)
+ 		return buffer, nil
+ 	}
+ 	buffer.Release()
+ 	return nil, err
+ }
 +
 +func (c *zxsecSSFastConn) Close() error {
 +	if c.raw != nil {
@@ -1010,10 +1043,10 @@ index 74bfb25..f96be6f 100644
  	preferAES := (info.AlgMask & ((uint64(1) << zx279133sec.AlgAES128GCM) | (uint64(1) << zx279133sec.AlgAES256GCM))) != 0
  	setZXSecTLS13AESPreferred(preferAES)
 diff --git a/hub/zxsec_tls_direct.go b/hub/zxsec_tls_direct.go
-index f9dde82..0686adc 100644
+index 2a07771..70588c9 100644
 --- a/hub/zxsec_tls_direct.go
 +++ b/hub/zxsec_tls_direct.go
-@@ -21,6 +21,7 @@ import (
+@@ -22,6 +22,7 @@ import (
  
  	"github.com/metacubex/tls"
  	utls "github.com/metacubex/utls"
@@ -1021,7 +1054,7 @@ index f9dde82..0686adc 100644
  	"golang.org/x/crypto/hkdf"
  
  	"zte/zx279133sec"
-@@ -29,7 +30,7 @@ import (
+@@ -30,7 +31,7 @@ import (
  const (
  	tlsVersion13             uint16 = 0x0304
  	tlsSuiteAES128GCMSHA256  uint16 = 0x1301
@@ -1030,7 +1063,7 @@ index f9dde82..0686adc 100644
  )
  
  // tlsHalfOffsets caches verified struct field offsets for *tls.Conn, *utls.Conn, and *gotls.Conn.
-@@ -163,7 +164,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeIn() {
+@@ -170,7 +171,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeIn() {
  	if cur == nil || sameInterface(cur, w.installedInCipher) {
  		return
  	}
@@ -1039,7 +1072,7 @@ index f9dde82..0686adc 100644
  		w.installedInCipher = cur
  		return
  	}
-@@ -209,7 +210,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeOut() {
+@@ -216,7 +217,7 @@ func (w *hwSessionReleaseConn) maybeReupgradeOut() {
  	if cur == nil || sameInterface(cur, w.installedOutCipher) {
  		return
  	}
@@ -1048,7 +1081,7 @@ index f9dde82..0686adc 100644
  		w.installedOutCipher = cur
  		return
  	}
-@@ -471,7 +472,7 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
+@@ -489,7 +490,7 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
  		return conn
  	}
  	zxsecTLSUpgradeAttempts.Add(1)
@@ -1057,7 +1090,7 @@ index f9dde82..0686adc 100644
  		zxsecTLSSkipDisabled.Add(1)
  		return conn
  	}
-@@ -622,6 +623,8 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
+@@ -682,6 +683,8 @@ func upgradeZXSecTLSConnWithKTLS(conn net.Conn, allowKTLSTX bool) net.Conn {
  	}
  	if kindOut == halfUpgradeCBC || kindIn == halfUpgradeCBC {
  		zxsecTLSUpgradeOKCBC.Add(1)
@@ -1066,7 +1099,7 @@ index f9dde82..0686adc 100644
  	} else {
  		zxsecTLSUpgradeOKGCM.Add(1)
  	}
-@@ -648,6 +651,7 @@ const (
+@@ -708,6 +711,7 @@ const (
  	halfUpgradeNone halfUpgradeKind = iota
  	halfUpgradeGCM
  	halfUpgradeCBC
@@ -1074,7 +1107,7 @@ index f9dde82..0686adc 100644
  )
  
  type halfUpgradeStatus uint8
-@@ -660,12 +664,21 @@ const (
+@@ -720,12 +724,21 @@ const (
  	halfStatusENOSPC
  )
  
@@ -1100,7 +1133,7 @@ index f9dde82..0686adc 100644
  		0xc012, // TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA
  		0x0005, // TLS_RSA_WITH_RC4_128_SHA
  		0xc007, // TLS_ECDHE_ECDSA_WITH_RC4_128_SHA
-@@ -705,6 +718,25 @@ func buildUpgradedHalfCipher(hcCipher any, vers uint16, suite uint16, trafficSec
+@@ -765,6 +778,25 @@ func buildUpgradedHalfCipher(hcCipher any, vers uint16, suite uint16, trafficSec
  			return nil, nil, halfUpgradeNone, halfStatusAlreadyUpgraded
  		}
  
@@ -1126,7 +1159,7 @@ index f9dde82..0686adc 100644
  		key := deriveOrExtractTLSGCMKey(origAEAD, vers, suite, trafficSecret)
  		if len(key) == 0 {
  			return nil, nil, halfUpgradeNone, halfStatusKeyExtractFailed
-@@ -774,6 +806,9 @@ func deriveTLS13TrafficKey(suite uint16, secret []byte) []byte {
+@@ -834,6 +866,9 @@ func deriveTLS13TrafficKey(suite uint16, secret []byte) []byte {
  	case tlsSuiteAES256GCMSHA384:
  		hashFn = sha512.New384
  		keyLen = 32
@@ -1136,7 +1169,7 @@ index f9dde82..0686adc 100644
  	default:
  		return nil
  	}
-@@ -1066,3 +1101,90 @@ func verifyAESCBCKey(clonedCBC zx279133sec.CBCMode, key []byte, isRead bool) (ok
+@@ -1126,3 +1161,90 @@ func verifyAESCBCKey(clonedCBC zx279133sec.CBCMode, key []byte, isRead bool) (ok
  	clonedCBC.CryptBlocks(candOut[:], in[:])
  	return refOut == candOut
  }
@@ -5876,33 +5909,8 @@ index 5835bc9..50f4e8e 100644
  // WrapVMessConn lazily upgrades sing-vmess AES-GCM AEADs when hub ZXSEC is linked.
  func WrapVMessConn(conn net.Conn) net.Conn {
  	if WrapVMessConnHook != nil && conn != nil {
-diff --git a/third_party/go-zx279133-sec/npu_tun_v2_test.go b/third_party/go-zx279133-sec/npu_tun_v2_test.go
-index 531d3c3..e8d9ffe 100644
---- a/third_party/go-zx279133-sec/npu_tun_v2_test.go
-+++ b/third_party/go-zx279133-sec/npu_tun_v2_test.go
-@@ -106,10 +106,16 @@ func TestSQMTunnelQoSClassificationAndContextStamping(t *testing.T) {
- 		t.Fatalf("HTTPS TCP:443 unmarked must keep CS0 (0), got %d", got)
- 	}
- 
--	c1, c2 := net.Pipe()
--	defer c1.Close()
--	defer c2.Close()
--	sock := mockRawSocketConn{Conn: c1}
-+	var sock net.Conn
-+	if uc, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}); err == nil {
-+		defer uc.Close()
-+		sock = uc
-+	} else {
-+		c1, c2 := net.Pipe()
-+		defer c1.Close()
-+		defer c2.Close()
-+		sock = mockRawSocketConn{Conn: c1}
-+	}
- 
- 	// Proxy flow with gaming UDP port must stamp outer socket.
- 	ctxProxy := WithFlowQoSContext(context.Background(), 0, true, 27015, false)
 diff --git a/third_party/go-zx279133-sec/ss_arena.go b/third_party/go-zx279133-sec/ss_arena.go
-index 4eb531d..d154b50 100644
+index f5a8db9..8aa6005 100644
 --- a/third_party/go-zx279133-sec/ss_arena.go
 +++ b/third_party/go-zx279133-sec/ss_arena.go
 @@ -70,9 +70,121 @@ func (w *SSArenaWriter) WriteChunks(nonce []byte, src []byte, dst io.Writer, dst
@@ -6081,8 +6089,21 @@ index 4eb531d..d154b50 100644
  	if len(dst) == 0 {
  		return 0, nil
  	}
+@@ -618,3 +769,12 @@ func (r *SSArenaReader) readIntoSoftware(nonce []byte, dst []byte, src io.Reader
+ 		return n, nil
+ 	}
+ }
++
++// IsFPGA reports whether this reader is bound to an active Artix-7 FPGA AEAD.
++func (r *SSArenaReader) IsFPGA() bool {
++	if r == nil || r.aead == nil {
++		return false
++	}
++	fpga := unwrapFPGAAEAD(r.aead)
++	return fpga != nil && !fpga.closed.Load()
++}
 diff --git a/third_party/go-zx279133-sec/ss_arena_linux.go b/third_party/go-zx279133-sec/ss_arena_linux.go
-index 61c74e6..d70caba 100644
+index 5eec605..71f1d53 100644
 --- a/third_party/go-zx279133-sec/ss_arena_linux.go
 +++ b/third_party/go-zx279133-sec/ss_arena_linux.go
 @@ -29,7 +29,215 @@ func unwrapHWGCM(a cipher.AEAD) *hwGCM {

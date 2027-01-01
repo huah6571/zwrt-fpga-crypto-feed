@@ -107,9 +107,9 @@ func TestSQMTunnelQoSClassificationAndContextStamping(t *testing.T) {
 	}
 
 	var sock net.Conn
-	if uc, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}); err == nil {
-		defer uc.Close()
-		sock = uc
+	if udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}); err == nil {
+		defer udpConn.Close()
+		sock = udpConn
 	} else {
 		c1, c2 := net.Pipe()
 		defer c1.Close()

@@ -65,7 +65,7 @@ quiesce_fttr_if_needed() {
 	for f in /etc/modules.d/30-nnp /etc/modules-boot.d/30-nnp; do
 		[ -f "$f" ] || continue
 		if ! grep -q 'companion_fttr_enable=' "$f" 2>/dev/null; then
-			sed -i 's/^nnp$/nnp companion_fttr_enable=0/' "$f" 2>/dev/null || true
+			sed -i 's/^nnp\([[:space:]].*\)\?$/& companion_fttr_enable=0/' "$f" 2>/dev/null || true
 		fi
 	done
 	for dev in fttr0 mini-olt; do

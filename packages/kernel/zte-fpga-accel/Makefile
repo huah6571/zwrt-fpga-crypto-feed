@@ -4,7 +4,7 @@ include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-fpga-accel
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -14,7 +14,7 @@ define KernelPackage/zte-fpga-accel
   TITLE:=ZTE ZX279132 Artix-7 XC7A100T Zero-Copy AEAD Accelerator (/dev/zte-fpga-crypto)
   DEPENDS:=@TARGET_zte_zx279132 +kmod-nnp
   FILES:=$(PKG_BUILD_DIR)/zte-fpga-accel.ko
-  AUTOLOAD:=$(call AutoLoad,35,zte-fpga-accel)
+  AUTOLOAD:=$(call AutoLoad,35,zte-fpga-accel,1)
 endef
 
 define KernelPackage/zte-fpga-accel/description

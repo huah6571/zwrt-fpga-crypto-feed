@@ -1,5 +1,5 @@
 diff --git a/package/kernel/nnp/Makefile b/package/kernel/nnp/Makefile
-index 26b9682688..0288c4f073 100644
+index 29bc7d9f83..46fa23aa21 100644
 --- a/package/kernel/nnp/Makefile
 +++ b/package/kernel/nnp/Makefile
 @@ -46,6 +46,7 @@ define Build/InstallDev
@@ -11,7 +11,7 @@ index 26b9682688..0288c4f073 100644
  	$(INSTALL_DATA) $(PKG_BUILD_DIR)/zx279133-stats.h $(1)/usr/include/zte/
  	$(INSTALL_DATA) $(PKG_BUILD_DIR)/zte_pon_uapi.h $(1)/usr/include/zte/zte_pon.h
 diff --git a/package/kernel/nnp/src/nnp_drv.h b/package/kernel/nnp/src/nnp_drv.h
-index 9d68712363..e525959e07 100644
+index 60a661e783..bcdfef2e7a 100644
 --- a/package/kernel/nnp/src/nnp_drv.h
 +++ b/package/kernel/nnp/src/nnp_drv.h
 @@ -481,6 +481,7 @@ struct nnp_netdev_priv {
@@ -31,10 +31,10 @@ index 9d68712363..e525959e07 100644
  	/* Primary XMAC0/1 + XPCS + Uni-SerDes + phylink (`lan1` on SG350H, `eth0` on G100) */
  	u32 primary_xmac_idx;
 diff --git a/package/kernel/nnp/src/nnp_flow_offload.c b/package/kernel/nnp/src/nnp_flow_offload.c
-index 6d730601d6..90ce45c882 100644
+index a5f43614fe..e44bc3c6fe 100644
 --- a/package/kernel/nnp/src/nnp_flow_offload.c
 +++ b/package/kernel/nnp/src/nnp_flow_offload.c
-@@ -1998,6 +1998,11 @@ static int nnp_match_single_netdev_hw_port(const struct nnp_priv *priv,
+@@ -2000,6 +2000,11 @@ static int nnp_match_single_netdev_hw_port(const struct nnp_priv *priv,
  		*out_hw_port = nnp_effective_comp_hw_port(priv);
  		return 0;
  	}
@@ -46,7 +46,7 @@ index 6d730601d6..90ce45c882 100644
  	if (priv->companion_port &&
  	    dev == READ_ONCE(priv->companion_fttr_ndev)) {
  		const struct nnp_kmod_priv *vpriv =
-@@ -2574,6 +2579,10 @@ static struct net_device *nnp_find_in_l3_dev_rcu(const struct nnp_priv *priv,
+@@ -2576,6 +2581,10 @@ static struct net_device *nnp_find_in_l3_dev_rcu(const struct nnp_priv *priv,
  	else if (priv->companion_port && priv->companion_lan_ndev &&
  		 nnp_effective_comp_hw_port(priv) == in_port)
  		ndev = priv->companion_lan_ndev;
@@ -91,21 +91,23 @@ index 0000000000..571241a3c9
 +
 +#endif /* __NNP_FPGA_EXT_H__ */
 diff --git a/package/kernel/nnp/src/nnp_kmod.c b/package/kernel/nnp/src/nnp_kmod.c
-index e5addf3118..67ea892881 100644
+index 87bf339b0e..1254b48d82 100644
 --- a/package/kernel/nnp/src/nnp_kmod.c
 +++ b/package/kernel/nnp/src/nnp_kmod.c
-@@ -65,8 +65,10 @@
+@@ -70,9 +70,12 @@
  
  #include "nnp_kmod.h"
  #include "nnp_ext_internal.h"
 +#include "nnp_fpga_ext.h"
+ #include "nnp_coord.h"
  
  static struct platform_driver nnp_platform_driver;
 +static bool nnp_fpga_ext_dispatch_rx(struct nnp_kmod_priv *vpriv, const void *data, u16 len);
++static void nnp_unregister_companion_fttr(struct nnp_priv *priv);
  static void nnp_kmod_seed_tnl_rss_locked(struct nnp_kmod_priv *vpriv);
  static void nnp_fttr_learn_rx(struct nnp_kmod_priv *vpriv, const u8 *smac,
  			      u16 vid12, u16 gem16);
-@@ -149,6 +151,11 @@ static bool defer_fw;
+@@ -202,6 +205,11 @@ static bool defer_fw;
  module_param(defer_fw, bool, 0444);
  MODULE_PARM_DESC(defer_fw, "Defer initial firmware load until debugfs load_fw command");
  
@@ -117,7 +119,7 @@ index e5addf3118..67ea892881 100644
  static bool hw_flow_offload = true;
  module_param(hw_flow_offload, bool, 0644);
  MODULE_PARM_DESC(hw_flow_offload, "Enable Linux TC_SETUP_FT 5,120-cell ZCAM flow offload (default: true)");
-@@ -836,6 +843,12 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
+@@ -890,6 +898,12 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
  									rx_dev = nnp_ndev_for_hw_port(
  										priv, eff_port);
  							}
@@ -130,7 +132,7 @@ index e5addf3118..67ea892881 100644
  							skb = napi_alloc_skb(napi,
  									     len + NET_IP_ALIGN);
  							if (skb) {
-@@ -893,6 +906,14 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
+@@ -947,6 +961,14 @@ static int nnp_napi_poll_group(struct nnp_priv *priv,
  											}
  										}
  									}
@@ -145,8 +147,8 @@ index e5addf3118..67ea892881 100644
  									if (priv->comp_own_xmac && !cdev) {
  										dev_kfree_skb_any(skb);
  										gs->runt_drops++;
-@@ -1125,6 +1146,221 @@ netdev_features_t nnp_features_check(struct sk_buff *skb,
- 	return features;
+@@ -1220,6 +1242,226 @@ static inline void nnp_idm_cpu_tx_flush(struct nnp_priv *priv)
+ 	}
  }
  
 +
@@ -160,7 +162,7 @@ index e5addf3118..67ea892881 100644
 +static struct nnp_fpga_ext_client __rcu *g_nnp_fpga_client;
 +
 +static bool nnp_fpga_ext_dispatch_rx(struct nnp_kmod_priv *vpriv,
-+					    const void *data, u16 len)
++				     const void *data, u16 len)
 +{
 +	struct nnp_fpga_ext_client *cl;
 +	bool handled = false;
@@ -196,6 +198,7 @@ index e5addf3118..67ea892881 100644
 +	if (priv->tx_pending >= 16U)
 +		nnp_tx_reclaim_locked(priv);
 +	if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
++		nnp_idm_cpu_tx_flush_locked(priv);
 +		nnp_tx_reclaim_locked(priv);
 +		if (priv->tx_pending >= NNP_IDM_TX_DEPTH - 1U) {
 +			spin_unlock_bh(&priv->tx_lock);
@@ -207,6 +210,7 @@ index e5addf3118..67ea892881 100644
 +		(u64)dma, len, nnp_effective_comp_hw_port(priv),
 +		false, 0x08000000U, false, 0U, 0U, &addr0_le, body_le);
 +	if (unlikely(st_err != 0)) {
++		nnp_idm_cpu_tx_flush_locked(priv);
 +		spin_unlock_bh(&priv->tx_lock);
 +		return st_err;
 +	}
@@ -226,8 +230,9 @@ index e5addf3118..67ea892881 100644
 +	priv->tx_pending++;
 +	priv->tx_xmit_calls++;
 +	priv->tx_packets_ok++;
-+	dma_wmb();
-+	writel(1U << 17, idm + nnp_idm_tx_doorbell_reg(NNP_IDM_CPU_TX_QUEUE));
++	/* Coalesce with any deferred netdev_xmit_more() TX doorbells cleanly */
++	priv->tx_notify_pending++;
++	nnp_idm_cpu_tx_flush_locked(priv);
 +	if (sync_tx_done) {
 +		u16 target_done = priv->tx_done_hw + priv->tx_pending;
 +		unsigned int spin;
@@ -259,6 +264,7 @@ index e5addf3118..67ea892881 100644
 +		return;
 +	idm = priv->nppt_base + NNP_IDM_BASE;
 +	spin_lock_bh(&priv->tx_lock);
++	nnp_idm_cpu_tx_flush_locked(priv);
 +	nnp_tx_reclaim_locked(priv);
 +	if (priv->tx_pending > 0U) {
 +		target_done = priv->tx_done_hw + priv->tx_pending;
@@ -342,6 +348,7 @@ index e5addf3118..67ea892881 100644
 +	out_host->is_ready = nnp_fpga_host_is_ready;
 +	out_host->is_link_up = nnp_fpga_host_is_link_up;
 +	mutex_unlock(&g_nnp_fpga_ext_lock);
++	nnp_unregister_companion_fttr(&vpriv->base);
 +	return 0;
 +}
 +EXPORT_SYMBOL_GPL(zte_nnp_fpga_register_client);
@@ -367,7 +374,7 @@ index e5addf3118..67ea892881 100644
  static netdev_tx_t nnp_xmit_one_linear_skb(struct sk_buff *skb,
  					   struct net_device *ndev)
  {
-@@ -4004,7 +4240,7 @@ static int nnp_netdev_open(struct net_device *ndev)
+@@ -4110,7 +4352,7 @@ static int nnp_netdev_open(struct net_device *ndev)
  	u32 i;
  	int ret;
  
@@ -376,7 +383,7 @@ index e5addf3118..67ea892881 100644
  		if (priv->comp_open_refs == 0U) {
  			ret = nnp_comp_xmac_open(priv);
  			if (ret)
-@@ -4016,7 +4252,7 @@ static int nnp_netdev_open(struct net_device *ndev)
+@@ -4122,7 +4364,7 @@ static int nnp_netdev_open(struct net_device *ndev)
  			netif_carrier_on(ndev);
  		else
  			netif_carrier_off(ndev);
@@ -385,7 +392,7 @@ index e5addf3118..67ea892881 100644
  		if (priv->xmac_open_refs == 0U) {
  			ret = nnp_xmac_open(priv, priv->primary_ndev);
  			if (ret)
-@@ -4097,10 +4333,10 @@ static int nnp_netdev_stop(struct net_device *ndev)
+@@ -4203,10 +4445,10 @@ static int nnp_netdev_stop(struct net_device *ndev)
  	u32 i;
  
  	netif_stop_queue(ndev);
@@ -398,7 +405,7 @@ index e5addf3118..67ea892881 100644
  		if (np->companion_tpid == 0x0703U && ndev->phydev) {
  			phy_stop(ndev->phydev);
  			phy_disconnect(ndev->phydev);
-@@ -4325,6 +4561,19 @@ static struct net_device *nnp_alloc_companion_ndev(struct nnp_priv *priv,
+@@ -4436,6 +4678,19 @@ static struct net_device *nnp_alloc_companion_ndev(struct nnp_priv *priv,
  					    (u8)priv->primary_xmac_idx;
  	np->is_primary_xmac = false;
  	np->companion_tpid = tpid;
@@ -418,20 +425,45 @@ index e5addf3118..67ea892881 100644
  	netif_carrier_off(ndev);
  	ret = register_netdev(ndev);
  	if (ret) {
-@@ -4338,6 +4587,12 @@ static void nnp_unregister_companion_ports(struct nnp_priv *priv)
+@@ -4445,22 +4700,32 @@ static struct net_device *nnp_alloc_companion_ndev(struct nnp_priv *priv,
+ 	return ndev;
+ }
+ 
+-static void nnp_unregister_companion_ports(struct nnp_priv *priv)
++static void nnp_unregister_companion_fttr(struct nnp_priv *priv)
  {
  	struct net_device *ndev;
  
-+	ndev = READ_ONCE(priv->companion_fpga_ndev);
-+	WRITE_ONCE(priv->companion_fpga_ndev, NULL);
+-	ndev = READ_ONCE(priv->companion_fttr_ndev);
+-	WRITE_ONCE(priv->companion_fttr_ndev, NULL);
++	ndev = xchg(&priv->companion_fttr_ndev, NULL);
 +	if (ndev) {
 +		unregister_netdev(ndev);
 +		free_netdev(ndev);
 +	}
- 	ndev = READ_ONCE(priv->companion_fttr_ndev);
- 	WRITE_ONCE(priv->companion_fttr_ndev, NULL);
++	ndev = xchg(&priv->companion_miniolt_ndev, NULL);
  	if (ndev) {
-@@ -4389,7 +4644,8 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
+ 		unregister_netdev(ndev);
+ 		free_netdev(ndev);
+ 	}
+-	ndev = READ_ONCE(priv->companion_miniolt_ndev);
+-	WRITE_ONCE(priv->companion_miniolt_ndev, NULL);
++}
++
++static void nnp_unregister_companion_ports(struct nnp_priv *priv)
++{
++	struct net_device *ndev;
++
++	ndev = xchg(&priv->companion_fpga_ndev, NULL);
+ 	if (ndev) {
+ 		unregister_netdev(ndev);
+ 		free_netdev(ndev);
+ 	}
++	nnp_unregister_companion_fttr(priv);
+ 	ndev = READ_ONCE(priv->companion_lan_ndev);
+ 	WRITE_ONCE(priv->companion_lan_ndev, NULL);
+ 	if (ndev) {
+@@ -4500,7 +4765,8 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
  		}
  		WRITE_ONCE(priv->companion_lan_ndev, ndev);
  	}
@@ -441,7 +473,7 @@ index e5addf3118..67ea892881 100644
  		ndev = nnp_alloc_companion_ndev(priv, "mini-olt", 0x0701U, false);
  		if (IS_ERR(ndev)) {
  			nnp_unregister_companion_ports(priv);
-@@ -4397,7 +4653,8 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
+@@ -4508,7 +4774,8 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
  		}
  		WRITE_ONCE(priv->companion_miniolt_ndev, ndev);
  	}
@@ -451,7 +483,7 @@ index e5addf3118..67ea892881 100644
  		ndev = nnp_alloc_companion_ndev(priv, "fttr0", 0x0702U, true);
  		if (IS_ERR(ndev)) {
  			nnp_unregister_companion_ports(priv);
-@@ -4405,6 +4662,14 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
+@@ -4516,6 +4783,14 @@ static int nnp_register_companion_ports(struct nnp_priv *priv)
  		}
  		WRITE_ONCE(priv->companion_fttr_ndev, ndev);
  	}
@@ -466,7 +498,7 @@ index e5addf3118..67ea892881 100644
  	return 0;
  }
  
-@@ -4612,7 +4877,7 @@ static void nnp_ethtool_get_pauseparam(struct net_device *ndev,
+@@ -4723,7 +4998,7 @@ static void nnp_ethtool_get_pauseparam(struct net_device *ndev,
  		if (READ_ONCE(np->core->combo_switching))
  			return;
  	}
@@ -475,7 +507,7 @@ index e5addf3118..67ea892881 100644
  		return;
  
  	pause->autoneg = ndev->phydev->autoneg;
-@@ -4633,7 +4898,7 @@ static int nnp_ethtool_set_pauseparam(struct net_device *ndev,
+@@ -4744,7 +5019,7 @@ static int nnp_ethtool_set_pauseparam(struct net_device *ndev,
  		if (READ_ONCE(np->core->combo_switching))
  			return -EBUSY;
  	}
@@ -484,7 +516,7 @@ index e5addf3118..67ea892881 100644
  		return -EOPNOTSUPP;
  	if (!ndev->phydev)
  		return -ENODEV;
-@@ -8410,6 +8675,11 @@ static int nnp_plat_probe(struct platform_device *pdev)
+@@ -9580,6 +9855,11 @@ static int nnp_plat_probe(struct platform_device *pdev)
  	if (ret)
  		dev_warn(dev, "nnp: /dev/nnp registration failed: %d\n",
  			 ret);
@@ -496,7 +528,7 @@ index e5addf3118..67ea892881 100644
  
  	priv->oc_nb.notifier_call = nnp_p1376_notifier_cb;
  	if (zx279133_p1376_notifier_register(&priv->oc_nb) == 0) {
-@@ -8559,6 +8829,22 @@ static void nnp_remove(struct platform_device *pdev)
+@@ -9750,6 +10030,22 @@ static void nnp_remove(struct platform_device *pdev)
  		vpriv->l2_fdb_q_len = 0U;
  		spin_unlock_irqrestore(&vpriv->l2_fdb_q_lock, flags);
  	}
@@ -517,8 +549,8 @@ index e5addf3118..67ea892881 100644
 +		}
 +	}
  	nnp_ctl_cdev_exit(vpriv);
+ 	nnp_coord_quiesce(vpriv);
  #ifdef NNP_HAS_XLATE_OFFLOAD
- 	nnp_xlate_offload_exit(vpriv);
 diff --git a/package/kernel/nnp/src/nnp_xmac.c b/package/kernel/nnp/src/nnp_xmac.c
 index 60fc1d3101..d39e60eaac 100644
 --- a/package/kernel/nnp/src/nnp_xmac.c
