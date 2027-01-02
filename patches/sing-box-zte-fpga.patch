@@ -375,6 +375,45 @@ index 13b4e62..b2ee204 100644
  						}
  					}
  				}
+diff --git a/common/zxsec/linux.go b/common/zxsec/linux.go
+index 1bb326b..50429ca 100644
+--- a/common/zxsec/linux.go
++++ b/common/zxsec/linux.go
+@@ -9,6 +9,7 @@ import (
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"syscall"
+ 	"unsafe"
+ 
+@@ -57,7 +58,26 @@ type realZXSecBackend struct {
+ 	dev *zx279133sec.Device
+ }
+ 
++func isReadOnlySingBoxCLI() bool {
++	if len(os.Args) < 2 || strings.HasSuffix(os.Args[0], ".test") {
++		return false
++	}
++	switch os.Args[1] {
++	case "version", "check", "format", "generate", "help", "completion", "-v", "--version", "-h", "--help":
++		return true
++	}
++	for _, a := range os.Args[1:] {
++		if a == "-v" || a == "--version" || a == "-h" || a == "--help" {
++			return true
++		}
++	}
++	return false
++}
++
+ func init() {
++	if isReadOnlySingBoxCLI() {
++		return
++	}
+ 	initZXSecWithOpener(openPlatformZXSecBackend)
+ }
+ 
 diff --git a/common/zxsec/ss_fastpath.go b/common/zxsec/ss_fastpath.go
 index fc764a4..e6f8059 100644
 --- a/common/zxsec/ss_fastpath.go
@@ -1879,10 +1918,10 @@ index 0000000..aa36bfd
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_arena_linux.go b/third_party/go-zx279133-sec/fpga_arena_linux.go
 new file mode 100644
-index 0000000..c2590eb
+index 0000000..ceec484
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_arena_linux.go
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,435 @@
 +//go:build linux
 +
 +// SPDX-License-Identifier: MIT
@@ -2291,6 +2330,9 @@ index 0000000..c2590eb
 +	}
 +	var ptr uint64
 +	if len(descs) > 0 {
++		for i := range descs {
++			descs[i].Status = 0xff
++		}
 +		ptr = uint64(uintptr(unsafe.Pointer(&descs[0])))
 +	}
 +	req := fpgaKernelAsyncReq{
@@ -2622,10 +2664,10 @@ index 0000000..b5c725a
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_engine.go b/third_party/go-zx279133-sec/fpga_engine.go
 new file mode 100644
-index 0000000..c4ae0e8
+index 0000000..06d6b10
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_engine.go
-@@ -0,0 +1,1330 @@
+@@ -0,0 +1,1328 @@
 +// SPDX-License-Identifier: MIT
 +package zx279133sec
 +
@@ -3698,8 +3740,7 @@ index 0000000..c4ae0e8
 +				return ret, nil
 +			}
 +			if !a.eng.recoverOnJobStatusFail(startGen, false) {
-+				clear(out)
-+				return nil, ErrAuthFailed
++				a.eng.needReprobe.Store(true)
 +			}
 +		}
 +		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
@@ -3735,8 +3776,7 @@ index 0000000..c4ae0e8
 +				return ret, nil
 +			}
 +			if !a.eng.recoverOnJobStatusFail(startGen, false) {
-+				clear(out)
-+				return nil, ErrAuthFailed
++				a.eng.needReprobe.Store(true)
 +			}
 +		}
 +		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
@@ -3918,7 +3958,7 @@ index 0000000..c4ae0e8
 +		}
 +	}
 +	if hasFail && !a.eng.recoverOnJobStatusFail(startGen, false) {
-+		return ErrAuthFailed
++		a.eng.needReprobe.Store(true)
 +	}
 +	for k, idx := range jobItemIdx {
 +		if jobs[k].Status == 0 {
@@ -3958,10 +3998,10 @@ index 0000000..c4ae0e8
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_ss_async.go b/third_party/go-zx279133-sec/fpga_ss_async.go
 new file mode 100644
-index 0000000..ee0d8f8
+index 0000000..8e6ce54
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_ss_async.go
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,735 @@
 +//go:build linux
 +
 +// SPDX-License-Identifier: MIT
@@ -4334,16 +4374,18 @@ index 0000000..ee0d8f8
 +	fpga := s.fpga
 +	var failedMask [fpgaAsyncMaxChunks]bool
 +	if !s.useSW && s.hwCnt > 0 {
++		var reapErr error
 +		if s.isAsync {
-+			err := fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
++			reapErr = fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
 +			fpga.eng.arenaBusy.Add(-1)
 +			s.isAsync = false
-+			if err != nil {
++			if reapErr != nil {
 +				fpga.eng.recordWindowError()
-+				return nil, err
 +			}
 +		}
-+		fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
++		if reapErr == nil {
++			fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
++		}
 +		anyFail := false
 +		for k := 0; k < s.hwCnt; k++ {
 +			if s.descs[k].Status != 0 {
@@ -4353,8 +4395,10 @@ index 0000000..ee0d8f8
 +				fpga.statsBucket().rx.recordHW(s.chunks[s.descIdx[k]].pLen)
 +			}
 +		}
-+		if anyFail && !fpga.eng.recoverOnJobStatusFail(s.startGen, false) {
-+			return nil, ErrAuthFailed
++		if anyFail && reapErr == nil {
++			if !fpga.eng.recoverOnJobStatusFail(s.startGen, false) {
++				fpga.eng.needReprobe.Store(true)
++			}
 +		}
 +	}
 +
@@ -6033,6 +6077,97 @@ index 5835bc9..50f4e8e 100644
  // WrapVMessConn lazily upgrades sing-vmess AES-GCM AEADs when hub ZXSEC is linked.
  func WrapVMessConn(conn net.Conn) net.Conn {
  	if WrapVMessConnHook != nil && conn != nil {
+diff --git a/third_party/go-zx279133-sec/sec_linux.go b/third_party/go-zx279133-sec/sec_linux.go
+index a0ae2f4..710a77e 100644
+--- a/third_party/go-zx279133-sec/sec_linux.go
++++ b/third_party/go-zx279133-sec/sec_linux.go
+@@ -50,7 +50,14 @@ func detectDefaultArenaSize() uint32 {
+ 	if err != nil {
+ 		return DefaultArenaSize
+ 	}
+-	return RecommendedArenaSize(parseMemTotalKiB(string(b)))
++	kb := parseMemTotalKiB(string(b))
++	// 512 MiB physical DRAM routers (ZX279132/279133) expose ~389 MiB Linux MemTotal
++	// after NPU/BTTL carveouts; use 512 KiB (order-7, 8x64 KiB slots) to avoid
++	// order-9 (2 MiB) buddy fragmentation warnings after long router uptime.
++	if kb > 0 && kb < 448*1024 {
++		return LowMemArenaSize
++	}
++	return RecommendedArenaSize(kb)
+ }
+ 
+ // DefaultDevice lazily opens the process-wide /dev/zx279133-sec arena pool.
+@@ -63,7 +70,7 @@ func DefaultDevice() (*Device, error) {
+ 	}
+ 	defaultOnce.Do(func() {
+ 		arenaBytes := detectDefaultArenaSize()
+-		dev0, err := OpenDevice(arenaBytes)
++		dev0, err := openDeviceFiltered(arenaBytes, false, nil)
+ 		if err != nil {
+ 			defaultErr = err
+ 			return
+@@ -73,12 +80,8 @@ func DefaultDevice() (*Device, error) {
+ 		if dev0.info.QueueID != 0 {
+ 			seen := map[uint32]bool{dev0.info.QueueID: true}
+ 			for i := 1; i < 4; i++ {
+-				extra, e := OpenDevice(arenaBytes)
+-				if e != nil {
+-					break
+-				}
+-				if seen[extra.info.QueueID] || extra.info.QueueID == 0 {
+-					_ = extra.Close()
++				extra, e := openDeviceFiltered(arenaBytes, true, seen)
++				if e != nil || extra == nil {
+ 					break
+ 				}
+ 				seen[extra.info.QueueID] = true
+@@ -114,6 +117,10 @@ func DefaultPoolQueueIDs() []uint32 {
+ 
+ // OpenDevice opens an isolated /dev/zx279133-sec handle and mmaps its WC arena.
+ func OpenDevice(arenaBytes uint32) (*Device, error) {
++	return openDeviceFiltered(arenaBytes, false, nil)
++}
++
++func openDeviceFiltered(arenaBytes uint32, dedicatedOnly bool, seen map[uint32]bool) (*Device, error) {
+ 	if DisabledByEnv() {
+ 		return nil, ErrUnavailable
+ 	}
+@@ -122,12 +129,30 @@ func OpenDevice(arenaBytes uint32) (*Device, error) {
+ 		return nil, err
+ 	}
+ 
+-	if arenaBytes > 0 {
+-		areq := ArenaReq{Size: arenaBytes}
++	if dedicatedOnly {
++		var pre Info
+ 		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
+-			iocInitArena, uintptr(unsafe.Pointer(&areq)))
+-		runtime.KeepAlive(&areq)
+-		if errno != 0 {
++			iocGetInfo, uintptr(unsafe.Pointer(&pre)))
++		runtime.KeepAlive(&pre)
++		if errno != 0 || pre.QueueID == 0 || (seen != nil && seen[pre.QueueID]) {
++			_ = syscall.Close(fd)
++			return nil, ErrUnavailable
++		}
++	}
++
++	if arenaBytes > 0 {
++		for trySz := arenaBytes; ; {
++			areq := ArenaReq{Size: trySz}
++			_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd),
++				iocInitArena, uintptr(unsafe.Pointer(&areq)))
++			runtime.KeepAlive(&areq)
++			if errno == 0 {
++				break
++			}
++			if errno == syscall.ENOMEM && trySz >= 2*DefaultSlotSize {
++				trySz >>= 1
++				continue
++			}
+ 			_ = syscall.Close(fd)
+ 			return nil, errno
+ 		}
 diff --git a/third_party/go-zx279133-sec/ss_arena.go b/third_party/go-zx279133-sec/ss_arena.go
 index f5a8db9..8aa6005 100644
 --- a/third_party/go-zx279133-sec/ss_arena.go
