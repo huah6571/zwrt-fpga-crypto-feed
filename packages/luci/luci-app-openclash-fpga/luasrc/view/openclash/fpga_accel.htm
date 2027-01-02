@@ -1,0 +1,92 @@
+<fieldset class="cbi-section">
+	<div class="oc">
+		<div class="main-card" style="padding:14px 18px;margin-top:4px;">
+			<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+				<div style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:8px;">
+					<span>⚡ ZTE Artix-7 FPGA + BTTL SEC + NPU 硬件加速引擎</span>
+					<span id="oc_fpga_core_badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:rgba(59,130,246,0.14);color:#2563eb;font-weight:500;">检测中...</span>
+				</div>
+				<div style="display:flex;gap:8px;flex-wrap:wrap;">
+					<a class="btn cbi-button cbi-button-action" style="font-size:12px;padding:3px 10px;" href="<%=luci.dispatcher.build_url("admin", "services", "openclash", "settings")%>">硬件加速策略设置</a>
+					<a class="btn cbi-button cbi-button-neutral" style="font-size:12px;padding:3px 10px;" href="<%=luci.dispatcher.build_url("admin", "services", "zte-fpga", "overview")%>">FPGA 硬件控制台</a>
+				</div>
+			</div>
+			<div id="oc_fpga_grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;font-size:12.5px;line-height:1.6;">
+				<div style="padding:9px 12px;border-radius:8px;border:1px solid rgba(128,128,128,0.2);">
+					<div style="opacity:0.75;font-size:11.5px;">Artix-7 XC7A100T (2500BASE-X Mode B)</div>
+					<div id="oc_fpga_chip" style="font-weight:600;">正在读取硬件状态...</div>
+					<div id="oc_fpga_rate" style="opacity:0.85;font-size:11.5px;">-</div>
+				</div>
+				<div style="padding:9px 12px;border-radius:8px;border:1px solid rgba(128,128,128,0.2);">
+					<div style="opacity:0.75;font-size:11.5px;">BTTL SEC 密码引擎 &amp; kTLS</div>
+					<div id="oc_sec_chip" style="font-weight:600;">正在读取...</div>
+					<div id="oc_sec_detail" style="opacity:0.85;font-size:11.5px;">-</div>
+				</div>
+				<div style="padding:9px 12px;border-radius:8px;border:1px solid rgba(128,128,128,0.2);">
+					<div style="opacity:0.75;font-size:11.5px;">ZX279132 NPU &amp; Mihomo 协同策略</div>
+					<div id="oc_npu_chip" style="font-weight:600;">正在读取...</div>
+					<div id="oc_policy_detail" style="opacity:0.85;font-size:11.5px;">-</div>
+				</div>
+			</div>
+		</div>
+	</div>
+</fieldset>
+<script type="text/javascript">//<![CDATA[
+(function() {
+	var prev = null;
+	function fmtBytes(n) {
+		n = Number(n || 0);
+		if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GiB';
+		if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MiB';
+		if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
+		return n + ' B';
+	}
+	function setTxt(id, txt, color) {
+		var el = document.getElementById(id);
+		if (!el) return;
+		el.textContent = txt;
+		if (color) el.style.color = color;
+	}
+	XHR.poll(3, '<%=luci.dispatcher.build_url("admin", "services", "openclash", "fpga_status")%>', null, function(x, d) {
+		if (!d || typeof d !== 'object') return;
+		var hw = d.hw || {};
+		var cfg = d.cfg || {};
+		var zx = d.zxsec || {};
+		var now = Date.now();
+		var rate = '等待流量采样...';
+		var rxb = Number(hw.net_rx_bytes || 0), txb = Number(hw.net_tx_bytes || 0), ops = Number(hw.mb_ops_done || 0);
+		if (prev && now > prev.t) {
+			var dt = (now - prev.t) / 1000.0;
+			var mbps = (((Math.max(0, rxb - prev.rxb) + Math.max(0, txb - prev.txb)) * 8.0) / (dt * 1e6)).toFixed(2);
+			var opsRate = Math.round(Math.max(0, ops - prev.ops) / dt);
+			rate = mbps + ' Mbps · ' + opsRate + ' ops/s · 累计 ' + fmtBytes(rxb + txb);
+		}
+		prev = { t: now, rxb: rxb, txb: txb, ops: ops };
+
+		var cv = d.core_ver ? d.core_ver.replace(/^Mihomo\s+Meta\s+/i, '').split(/\s+/)[0] : 'Mihomo FPGA';
+		setTxt('oc_fpga_core_badge', (d.running ? '内核运行中 · ' : '内核就绪 · ') + cv, d.running ? '#16a34a' : '#2563eb');
+
+		if (hw.mgmt_online) {
+			setTxt('oc_fpga_chip', '● XC7A100T 在线 (' + (hw.iface || 'fpga0') + ' 2500BASE-X · 125MHz)', '#16a34a');
+			setTxt('oc_fpga_rate', rate + ' (已完成 ' + ops + ' AEAD)');
+		} else {
+			var st = (hw.driver_mode || 'standby') + '/' + (hw.driver_state || 'offline');
+			setTxt('oc_fpga_chip', '○ 协处理器待机/离线 (' + st + ')', '#d97706');
+			setTxt('oc_fpga_rate', '自动回落至 BTTL SEC + NPU 加速');
+		}
+
+		var secOn = d.sec_present && cfg.sec_offload !== '0';
+		setTxt('oc_sec_chip', secOn ? '● BTTL SEC 在线 (1024 会话槽)' : '○ BTTL SEC 已关闭/不可用', secOn ? '#16a34a' : '#d97706');
+		var ktlsTxt = (cfg.ktls_tx !== '0' && secOn) ? 'kTLS TX 已启用' : 'kTLS TX 已关闭';
+		if (zx && zx.fpga && typeof zx.fpga === 'object') {
+			ktlsTxt += ' · Mihomo FPGA 活跃';
+		}
+		setTxt('oc_sec_detail', ktlsTxt + (cfg.fpga_lock_core !== '0' ? ' · 专用内核保护锁已开启' : ''));
+
+		var npuOn = d.npu_present && cfg.npu_offload !== '0';
+		setTxt('oc_npu_chip', npuOn ? ('● NPU utun 快转已就绪' + (d.npu_flowtable ? ' + 硬件流表' : '')) : '○ NPU 协同已关闭', npuOn ? '#16a34a' : '#6b7280');
+		var polMap = { 'auto': 'auto (SEC + FPGA 双引擎协同)', 'all': 'all (强制全部走 FPGA Mode B)', '0': 'off (仅 SEC/CPU)' };
+		setTxt('oc_policy_detail', '当前策略: ' + (polMap[cfg.fpga_offload] || cfg.fpga_offload || 'auto'));
+	});
+})();
+//]]></script>

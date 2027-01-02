@@ -50,6 +50,7 @@ zwrt-fpga-crypto-feed/
 │   ├── kernel/zte-fpga-accel/      # Out-of-tree kmod-zte-fpga-accel (/dev/zte-fpga-crypto)
 │   ├── net/zte-fpga-crypto/        # fpgactl, fpga-load, init script, Mode A NPU setup, bitstream
 │   ├── luci/luci-app-zte-fpga/     # LuCI 25.12 Web UI (Overview, Mode A Peers, Diagnostics, KAT)
+│   ├── luci/luci-app-openclash-fpga/    # FPGA + BTTL SEC + NPU adapted OpenClash (auto-bound to Mihomo FPGA core)
 │   └── net/prism-core-zte-fpga/    # prism-core-mihomo-fpga & prism-core-singbox-fpga (GitHub Release downloads)
 ├── zwrt-hooks/
 │   ├── 001-fpga-olt-opt-in-crypto-mode.patch   # Opt-in fpga_mode=crypto sysfs (keeps mode=olt default)
