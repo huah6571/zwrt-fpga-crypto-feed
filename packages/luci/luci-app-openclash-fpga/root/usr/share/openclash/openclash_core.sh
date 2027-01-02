@@ -80,13 +80,13 @@ fi
 TARGET_CORE_PATH="$meta_core_path"
 if [ "$(uci_get_config "fpga_lock_core" || echo 1)" = "1" ] && [ -x /usr/bin/mihomo ] && [ "$CORE_TYPE" = "Meta" ] && [ -z "$DIRECT_CORE_URL" ]; then
    ln -sf /usr/bin/mihomo "$TARGET_CORE_PATH"
-   FPGA_CV="$(/usr/bin/mihomo -v 2>/dev/null | awk -F ' ' '{print $3}' | head -1)"
+   FPGA_CV="$(/usr/bin/mihomo -v 2>/dev/null | grep -i '^Mihomo' | awk -F ' ' '{print $3}' | head -1)"
    LOG_TIP "【FPGA 硬件加速保护已启用】当前已绑定支持 Artix-7 FPGA + BTTL SEC 的专用 Mihomo 内核 (${FPGA_CV:-/usr/bin/mihomo})；如需下载普通无加速上游内核，请先在【插件设置 -> 硬件加速 (FPGA/SEC)】中关闭内核保护锁定。"
    dec_job_counter_and_restart "0"
    del_lock
    exit 0
 fi
-CORE_CV=$($TARGET_CORE_PATH -v 2>/dev/null |awk -F ' ' '{print $3}' |head -1)
+CORE_CV=$($TARGET_CORE_PATH -v 2>/dev/null |grep -i '^Mihomo' |awk -F ' ' '{print $3}' |head -1)
 TMP_FILE="${TARGET_CORE_PATH}.new.$$"
 
 if [ "$CORE_TYPE" = "Oix" ]; then

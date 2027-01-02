@@ -311,7 +311,7 @@ local function coremetacv()
 	local key = st and (tostring(st.mtime) .. "-" .. tostring(st.size)) or ""
 
 	local v = fs.cached_value("core_cv_cache", key, function()
-		local out = SYS.exec(string.format("%s -v 2>/dev/null |awk -F ' ' '{print $3}' |head -1 |tr -d '\n'", meta_core_path))
+		local out = SYS.exec(string.format("%s -v 2>/dev/null |grep -i '^Mihomo' |awk -F ' ' '{print $3}' |head -1 |tr -d '\n'", meta_core_path))
 		if not out or out == "" then return nil end
 		return out
 	end)
@@ -1693,6 +1693,7 @@ end
 
 function action_fpga_status()
 	local jsonc = require "luci.jsonc"
+	local NXFS = require "nixio.fs"
 	local fpga_iface = fs.uci_get_config("config", "fpga_iface") or "fpga0"
 	if not fpga_iface:match("^[%w_%-%.]+$") then fpga_iface = "fpga0" end
 	local hw_raw = SYS.exec(string.format("/usr/sbin/fpgactl --iface '%s' status-json 2>/dev/null", fpga_iface)) or ""
@@ -1711,7 +1712,7 @@ function action_fpga_status()
 			zxsec = jsonc.parse(zraw)
 		end
 	end
-	local core_ver = SYS.exec("/etc/openclash/core/clash_meta -v 2>/dev/null | head -n 1"):gsub("%s+$", "")
+	local core_ver = SYS.exec("/etc/openclash/core/clash_meta -v 2>/dev/null | grep -i '^Mihomo' | head -n 1"):gsub("%s+$", "")
 	local npu_ft = (SYS.call("grep -q 'enabled=1' /sys/kernel/debug/nnp/ft_stats 2>/dev/null") == 0)
 		or ((uci:get("firewall", "@defaults[0]", "flow_offloading_hw") or "0") == "1")
 	local res = {
