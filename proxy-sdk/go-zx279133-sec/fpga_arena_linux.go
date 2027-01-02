@@ -112,6 +112,8 @@ type fpgaArenaDevice struct {
 	submitHook      func([]fpgaKernelJobDesc) error
 	submitAsyncHook func([]fpgaKernelJobDesc) (uint32, error)
 	reapHook        func(uint32, []fpgaKernelJobDesc) error
+	ctrlHook        func(addr uint16, write bool, val uint32) (uint32, error)
+	setKeyHook      func(slot uint16, alg uint8, valid bool, key []byte) error
 }
 
 func openFPGAArenaDevice() (*fpgaArenaDevice, error) {
@@ -250,6 +252,12 @@ func (d *fpgaArenaDevice) RefreshTelemetry() (txFrames, rxFrames uint64) {
 }
 
 func (d *fpgaArenaDevice) CtrlRead(addr uint16) (uint32, error) {
+	if d.ctrlHook != nil {
+		return d.ctrlHook(addr, false, 0)
+	}
+	if d.file == nil {
+		return 0, ErrUnavailable
+	}
 	req := fpgaKernelCtrlReq{Addr: addr, Write: 0}
 	for {
 		_, _, errno := syscall.Syscall(
@@ -269,6 +277,13 @@ func (d *fpgaArenaDevice) CtrlRead(addr uint16) (uint32, error) {
 }
 
 func (d *fpgaArenaDevice) CtrlWrite(addr uint16, val uint32) error {
+	if d.ctrlHook != nil {
+		_, err := d.ctrlHook(addr, true, val)
+		return err
+	}
+	if d.file == nil {
+		return ErrUnavailable
+	}
 	req := fpgaKernelCtrlReq{Addr: addr, Write: 1, Val: val}
 	for {
 		_, _, errno := syscall.Syscall(
@@ -288,6 +303,12 @@ func (d *fpgaArenaDevice) CtrlWrite(addr uint16, val uint32) error {
 }
 
 func (d *fpgaArenaDevice) SetKey(slot uint16, alg uint8, valid bool, key []byte) error {
+	if d.setKeyHook != nil {
+		return d.setKeyHook(slot, alg, valid, key)
+	}
+	if d.file == nil {
+		return ErrUnavailable
+	}
 	var req fpgaKernelKeyReq
 	req.Slot = slot
 	req.Alg = alg

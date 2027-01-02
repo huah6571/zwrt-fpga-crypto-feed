@@ -50,6 +50,9 @@ type FPGAEngine struct {
 	cooldownUntil  atomic.Int64
 	needReprobe    atomic.Bool
 	everSentData   atomic.Bool
+	recoverMu      sync.Mutex
+	scratchStamped atomic.Bool
+	reprogramGen   atomic.Uint64
 }
 
 var (
@@ -198,6 +201,7 @@ func DefaultFPGAEngine() (*FPGAEngine, error) {
 		reqCh:     make(chan *fpgaPendingReq, 256),
 		stopCh:    make(chan struct{}),
 	}
+	eng.stampScratchBestEffort()
 	eng.wg.Add(1)
 	go eng.workerLoop()
 	fpgaGlobalEngine = eng
@@ -324,7 +328,66 @@ func (e *FPGAEngine) writeKeyEntryHardware(slot uint16, alg uint8, valid bool, k
 	return e.tr.CtrlWrite(FPGARegKeyMeta, meta)
 }
 
+func (e *FPGAEngine) stampScratchBestEffort() {
+	if e == nil {
+		return
+	}
+	if err := e.ctrlWrite(FPGARegScratch, fpgaScratchMagic); err == nil {
+		e.scratchStamped.Store(true)
+	}
+}
+
+func (e *FPGAEngine) hasActiveSlots() bool {
+	e.slotMu.Lock()
+	defer e.slotMu.Unlock()
+	for i := 0; i < FPGAModeBMaxKeySlots; i++ {
+		if e.slots[i].inUse {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *FPGAEngine) reprogramAllShadowSlotsLocked() error {
+	type activeEntry struct {
+		slot uint16
+		alg  uint8
+		key  [32]byte
+		klen uint8
+	}
+	var list []activeEntry
+	e.slotMu.Lock()
+	for i := 0; i < FPGAModeBMaxKeySlots; i++ {
+		if e.slots[i].inUse {
+			list = append(list, activeEntry{
+				slot: uint16(i),
+				alg:  e.slots[i].alg,
+				key:  e.slots[i].key,
+				klen: e.slots[i].keyLen,
+			})
+		}
+	}
+	e.slotMu.Unlock()
+	for idx := range list {
+		it := &list[idx]
+		if wErr := e.writeKeyEntryHardware(it.slot, it.alg, true, it.key[:it.klen]); wErr != nil {
+			return wErr
+		}
+	}
+	e.stampScratchBestEffort()
+	if len(list) > 0 {
+		e.reprogramGen.Add(1)
+		fpgaStats.keyReprograms.Add(1)
+	}
+	return nil
+}
+
 func (e *FPGAEngine) maybeRecoverAfterReset() error {
+	if !e.needReprobe.Load() {
+		return nil
+	}
+	e.recoverMu.Lock()
+	defer e.recoverMu.Unlock()
 	if !e.needReprobe.Load() {
 		return nil
 	}
@@ -332,42 +395,62 @@ func (e *FPGAEngine) maybeRecoverAfterReset() error {
 	if err != nil || !isSupportedFPGAMagicVer(ver) {
 		return ErrUnavailable
 	}
-	rxCnt, err := e.ctrlRead(FPGARegRxDataCount)
-	if err != nil {
-		return err
+	needReprog := false
+	if e.scratchStamped.Load() {
+		if sc, sErr := e.ctrlRead(FPGARegScratch); sErr == nil && sc != fpgaScratchMagic {
+			needReprog = true
+		}
 	}
-	if e.everSentData.Load() && rxCnt == 0 {
-		type activeEntry struct {
-			slot uint16
-			alg  uint8
-			key  [32]byte
-			klen uint8
+	if !needReprog && e.everSentData.Load() {
+		rxCnt, rErr := e.ctrlRead(FPGARegRxDataCount)
+		if rErr != nil {
+			return rErr
 		}
-		var list []activeEntry
-		e.slotMu.Lock()
-		for i := 0; i < FPGAModeBMaxKeySlots; i++ {
-			if e.slots[i].inUse {
-				list = append(list, activeEntry{
-					slot: uint16(i),
-					alg:  e.slots[i].alg,
-					key:  e.slots[i].key,
-					klen: e.slots[i].keyLen,
-				})
-			}
+		if rxCnt == 0 {
+			needReprog = true
 		}
-		e.slotMu.Unlock()
-		for idx := range list {
-			it := &list[idx]
-			if wErr := e.writeKeyEntryHardware(it.slot, it.alg, true, it.key[:it.klen]); wErr != nil {
-				return wErr
-			}
-		}
-		if len(list) > 0 {
-			fpgaStats.keyReprograms.Add(1)
+	}
+	if needReprog {
+		if err := e.reprogramAllShadowSlotsLocked(); err != nil {
+			return err
 		}
 	}
 	e.needReprobe.Store(false)
 	return nil
+}
+
+func (e *FPGAEngine) recoverOnJobStatusFail(startGen uint64, hasEncryptFail bool) bool {
+	if e == nil || !e.hasActiveSlots() {
+		return false
+	}
+	if e.reprogramGen.Load() != startGen {
+		return true
+	}
+	e.recoverMu.Lock()
+	defer e.recoverMu.Unlock()
+	if e.reprogramGen.Load() != startGen {
+		return true
+	}
+	ver, err := e.ctrlRead(FPGARegMagicVer)
+	if err != nil || !isSupportedFPGAMagicVer(ver) {
+		return false
+	}
+	needReprog := false
+	if e.scratchStamped.Load() {
+		if sc, sErr := e.ctrlRead(FPGARegScratch); sErr == nil && sc != fpgaScratchMagic {
+			needReprog = true
+		}
+	} else if hasEncryptFail {
+		needReprog = true
+	}
+	if !needReprog {
+		return false
+	}
+	if err := e.reprogramAllShadowSlotsLocked(); err != nil {
+		return false
+	}
+	e.needReprobe.Store(false)
+	return true
 }
 
 func (e *FPGAEngine) allocSlot(alg uint8, key []byte) (uint16, error) {
@@ -407,6 +490,9 @@ func (e *FPGAEngine) allocSlot(alg uint8, key []byte) (uint16, error) {
 		return 0, err
 	}
 
+	if !e.scratchStamped.Load() {
+		e.stampScratchBestEffort()
+	}
 	fpgaStats.activeSlots.Add(1)
 	fpgaStats.totalAllocated.Add(1)
 	return uint16(chosen), nil
@@ -883,6 +969,7 @@ func (a *fpgaAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 		inData = cp
 	}
 
+	startGen := a.eng.reprogramGen.Load()
 	if a.eng.arena != nil {
 		jb := FPGAJob{
 			KeyID:   a.slot,
@@ -893,10 +980,13 @@ func (a *fpgaAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 			OutData: out[:pLen],
 		}
 		copy(jb.Nonce[:], nonce)
-		if err := a.eng.submitArenaCoalesced(&jb); err == nil && jb.Status == 0 {
-			copy(out[pLen:], jb.OutTag[:])
-			a.statsBucket().tx.recordHW(pLen)
-			return ret
+		if err := a.eng.submitArenaCoalesced(&jb); err == nil {
+			if jb.Status == 0 {
+				copy(out[pLen:], jb.OutTag[:])
+				a.statsBucket().tx.recordHW(pLen)
+				return ret
+			}
+			_ = a.eng.recoverOnJobStatusFail(startGen, true)
 		}
 		a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
 		return a.fallback.Seal(dst, nonce, inData, additionalData)
@@ -917,10 +1007,13 @@ func (a *fpgaAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 
 	select {
 	case a.eng.reqCh <- req:
-		if err := <-req.done; err == nil && req.job.Status == 0 {
-			copy(out[pLen:], req.job.OutTag[:])
-			a.statsBucket().tx.recordHW(pLen)
-			return ret
+		if err := <-req.done; err == nil {
+			if req.job.Status == 0 {
+				copy(out[pLen:], req.job.OutTag[:])
+				a.statsBucket().tx.recordHW(pLen)
+				return ret
+			}
+			_ = a.eng.recoverOnJobStatusFail(startGen, true)
 		}
 		a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
 		return a.fallback.Seal(dst, nonce, inData, additionalData)
@@ -958,6 +1051,7 @@ func (a *fpgaAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, 
 		ctData = cp
 	}
 
+	startGen := a.eng.reprogramGen.Load()
 	if a.eng.arena != nil {
 		jb := FPGAJob{
 			KeyID:   a.slot,
@@ -971,12 +1065,14 @@ func (a *fpgaAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, 
 		copy(jb.Tag[:], ciphertext[pLen:])
 		err := a.eng.submitArenaCoalesced(&jb)
 		if err == nil {
-			if jb.Status != 0 {
+			if jb.Status == 0 {
+				a.statsBucket().rx.recordHW(pLen)
+				return ret, nil
+			}
+			if !a.eng.recoverOnJobStatusFail(startGen, false) {
 				clear(out)
 				return nil, ErrAuthFailed
 			}
-			a.statsBucket().rx.recordHW(pLen)
-			return ret, nil
 		}
 		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
 		if len(ctData) == pLen && &ctData[0] != &ciphertext[0] {
@@ -1006,12 +1102,14 @@ func (a *fpgaAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, 
 	case a.eng.reqCh <- req:
 		err := <-req.done
 		if err == nil {
-			if req.job.Status != 0 {
+			if req.job.Status == 0 {
+				a.statsBucket().rx.recordHW(pLen)
+				return ret, nil
+			}
+			if !a.eng.recoverOnJobStatusFail(startGen, false) {
 				clear(out)
 				return nil, ErrAuthFailed
 			}
-			a.statsBucket().rx.recordHW(pLen)
-			return ret, nil
 		}
 		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
 		if len(ctData) == pLen && &ctData[0] != &ciphertext[0] {
@@ -1077,6 +1175,7 @@ func (a *fpgaAEAD) SealArenaBatch(items []AEADBatchItem) error {
 	if len(jobs) == 0 {
 		return nil
 	}
+	startGen := a.eng.reprogramGen.Load()
 	if err := a.eng.SubmitJobs(jobs); err != nil {
 		for k, idx := range jobItemIdx {
 			it := &items[idx]
@@ -1085,9 +1184,24 @@ func (a *fpgaAEAD) SealArenaBatch(items []AEADBatchItem) error {
 		}
 		return nil
 	}
+	hasFail := false
+	for k := range jobs {
+		if jobs[k].Status != 0 {
+			hasFail = true
+			break
+		}
+	}
+	if hasFail {
+		_ = a.eng.recoverOnJobStatusFail(startGen, true)
+	}
 	for k, idx := range jobItemIdx {
 		it := &items[idx]
 		pLen := len(jobs[k].Data)
+		if jobs[k].Status != 0 {
+			it.Dst = a.fallback.Seal(it.Dst[:0], it.Nonce, jobs[k].Data, it.AAD)
+			a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
+			continue
+		}
 		copy(it.Dst[pLen:], jobs[k].OutTag[:])
 		a.statsBucket().tx.recordHW(pLen)
 	}
@@ -1152,6 +1266,7 @@ func (a *fpgaAEAD) OpenArenaBatch(items []AEADBatchItem) error {
 	if len(jobs) == 0 {
 		return nil
 	}
+	startGen := a.eng.reprogramGen.Load()
 	if err := a.eng.SubmitJobs(jobs); err != nil {
 		for k, idx := range jobItemIdx {
 			it := &items[idx]
@@ -1167,11 +1282,31 @@ func (a *fpgaAEAD) OpenArenaBatch(items []AEADBatchItem) error {
 		}
 		return nil
 	}
+	hasFail := false
 	for k := range jobs {
 		if jobs[k].Status != 0 {
+			hasFail = true
+			break
+		}
+	}
+	if hasFail && !a.eng.recoverOnJobStatusFail(startGen, false) {
+		return ErrAuthFailed
+	}
+	for k, idx := range jobItemIdx {
+		if jobs[k].Status == 0 {
+			a.statsBucket().rx.recordHW(len(jobs[k].Data))
+			continue
+		}
+		it := &items[idx]
+		full := make([]byte, len(jobs[k].Data)+FPGATagLen)
+		copy(full, jobs[k].Data)
+		copy(full[len(jobs[k].Data):], jobs[k].Tag[:])
+		res, oErr := a.fallback.Open(it.Dst[:0], it.Nonce, full, it.AAD)
+		if oErr != nil {
 			return ErrAuthFailed
 		}
-		a.statsBucket().rx.recordHW(len(jobs[k].Data))
+		it.Dst = res
+		a.statsBucket().rx.recordSW(len(jobs[k].Data), FallbackIOCTLErr)
 	}
 	return nil
 }

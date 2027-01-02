@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Re-sync Mode A WAN interface / dynamic WAN IPv4 & NPU flowtable on WAN ifup
+
+[ "${ACTION:-}" = "ifup" ] || exit 0
+case "${INTERFACE:-}" in
+	loopback|lan) exit 0 ;;
+esac
+
+[ -x /usr/libexec/zte-fpga-crypto/modea-npu-setup.sh ] || exit 0
+[ "$(uci -q get zte_fpga.main.enabled 2>/dev/null || echo 0)" = "1" ] || exit 0
+[ "$(uci -q get zte_fpga.main.mode_a 2>/dev/null || echo 0)" = "1" ] || exit 0
+uci -q show zte_fpga 2>/dev/null | grep -E '\.enabled=' | grep -v 'zte_fpga\.main\.enabled=' | grep -q "'1'" || exit 0
+
+(
+	exec 9>/var/lock/zte-fpga-modea.lock
+	flock -n 9 || exit 0
+	/usr/libexec/zte-fpga-crypto/modea-npu-setup.sh sync >/dev/null 2>&1 || true
+) </dev/null >/dev/null 2>&1 &
+exit 0

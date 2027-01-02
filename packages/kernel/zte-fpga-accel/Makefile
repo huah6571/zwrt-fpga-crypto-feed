@@ -3,8 +3,8 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=zte-fpga-accel
-PKG_VERSION:=2.1.0
-PKG_RELEASE:=2
+PKG_VERSION:=2.2.2
+PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -21,7 +21,7 @@ define KernelPackage/zte-fpga-accel/description
   Standalone out-of-tree kernel module providing the 1 MiB zero-copy mmap
   Arena, 40-slot sliding window, 16-slot hardware OOO burst & async ioctl
   fastpath (/dev/zte-fpga-crypto) for Artix-7 XC7A100T on ZX279132 boards
-  (G7615v1 / G100). Binds strictly through nnp.ko exported nnp_fpga_ext.h
+  (G7615v1 / G100 / G7615A / G301 / HX5-FM1Pro). Binds strictly through nnp.ko exported nnp_fpga_ext.h
   RCU callbacks without embedding driver code inside package/kernel/nnp/src/.
 endef
 

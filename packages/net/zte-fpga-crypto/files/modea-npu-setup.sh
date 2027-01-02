@@ -10,6 +10,8 @@ CMD="${1:-sync}"
 FPGACTL="/usr/sbin/fpgactl"
 RUN_DIR="/var/run/zte-fpga"
 VIDS_FILE="$RUN_DIR/modea_vids.state"
+FW4_INC_DIR="/usr/share/nftables.d/chain-pre/forward"
+FW4_INC_FILE="$FW4_INC_DIR/95-zte-fpga-modea.nft"
 
 detect_wan_iface() {
 	local w=""
@@ -25,15 +27,39 @@ detect_wan_iface() {
 	printf '%s' "$w"
 }
 
+detect_wan_ip4() {
+	local net="" ip4=""
+	network_flush_cache
+	network_find_wan net || true
+	if [ -n "$net" ]; then
+		network_get_ipaddr ip4 "$net" || true
+	fi
+	if [ -z "$ip4" ] && [ -n "${WAN_IFACE:-}" ]; then
+		ip4="$(ip -4 -o addr show dev "$WAN_IFACE" 2>/dev/null | awk 'NR==1 {split($4,a,"/"); print a[1]; exit}')"
+	fi
+	printf '%s' "$ip4"
+}
+
 detect_if_mac() {
 	local d="$1"
 	cat "/sys/class/net/$d/address" 2>/dev/null || printf '02:00:00:00:00:01'
+}
+
+clean_fw4_modea_rules() {
+	local h
+	rm -f "$FW4_INC_FILE"
+	if nft -a list chain inet fw4 forward >/dev/null 2>&1; then
+		for h in $(nft -a list chain inet fw4 forward 2>/dev/null | awk '/fpga_modea_fw4/ {print $NF}'); do
+			nft delete rule inet fw4 forward handle "$h" 2>/dev/null || true
+		done
+	fi
 }
 
 teardown_modea() {
 	local iface vid pid
 	iface="$(uci -q get zte_fpga.main.iface 2>/dev/null || echo fpga0)"
 	nft delete table inet fpga_modea 2>/dev/null || true
+	clean_fw4_modea_rules
 	for pid in 0 1 2 3; do
 		[ -x "$FPGACTL" ] && "$FPGACTL" --iface "$iface" peer-del "$pid" >/dev/null 2>&1 || true
 		ip rule del fwmark "$((100 + pid))" lookup "$((100 + pid))" 2>/dev/null || true
@@ -81,6 +107,7 @@ setup_one_peer() {
 	config_get sport "$cfg" src_port "51820"
 	config_get dip "$cfg" dst_ip ""
 	config_get dport "$cfg" dst_port "51820"
+	[ -n "$sip" ] || sip="$(detect_wan_ip4)"
 	[ -n "$ekey" ] && [ -n "$sip" ] && [ -n "$dip" ] || return 0
 	[ -n "$dkey" ] || dkey="$ekey"
 
@@ -113,7 +140,7 @@ setup_one_peer() {
 		ip link set "${MAIN_IFACE}.${vid}" up
 		sysctl -qw "net.ipv4.conf.${MAIN_IFACE}.${vid}.rp_filter=0" || true
 		ALL_VIDS="$ALL_VIDS $vid"
-		FT_DEVS="${FT_DEVS}, ${MAIN_IFACE}.${vid}"
+		FT_DEVS="${FT_DEVS}, \"${MAIN_IFACE}.${vid}\""
 	done
 	ip link set "${MAIN_IFACE}.${v_ei}" mtu 1420 || true
 	ip link set "${MAIN_IFACE}.${v_do}" mtu 1420 || true
@@ -149,13 +176,14 @@ case "$CMD" in
 		config_get WAN_IFACE main wan_iface ""
 		config_get_bool NPU_FT main npu_flowtable 1
 		[ -n "$WAN_IFACE" ] || WAN_IFACE="$(detect_wan_iface)"
-		FT_DEVS="${LAN_IFACE}"
-		[ -d "/sys/class/net/$WAN_IFACE" ] && [ "$WAN_IFACE" != "$LAN_IFACE" ] && FT_DEVS="${FT_DEVS}, ${WAN_IFACE}"
+		FT_DEVS="\"${LAN_IFACE}\""
+		[ -d "/sys/class/net/$MAIN_IFACE" ] && [ "$MAIN_IFACE" != "$LAN_IFACE" ] && FT_DEVS="${FT_DEVS}, \"${MAIN_IFACE}\""
+		[ -d "/sys/class/net/$WAN_IFACE" ] && [ "$WAN_IFACE" != "$LAN_IFACE" ] && [ "$WAN_IFACE" != "$MAIN_IFACE" ] && FT_DEVS="${FT_DEVS}, \"${WAN_IFACE}\""
 		config_foreach setup_one_peer peer
 		[ -n "$ALL_VIDS" ] && printf '%s\n' "$ALL_VIDS" > "$VIDS_FILE"
 		if [ "$ACTIVE_PEERS" -gt 0 ] && [ "$NPU_FT" -eq 1 ] && [ -d "/sys/class/net/$LAN_IFACE" ]; then
 			sysctl -qw net.ipv4.ip_forward=1 || true
-			nft -f - <<EOF
+			nft -f - <<EOF_NFT
 table inet fpga_modea {
 	flowtable ft_npu {
 		hook ingress priority -10;
@@ -170,11 +198,16 @@ table inet fpga_modea {
 		ct state established,related flow add @ft_npu${NFT_FWD}
 	}
 }
-EOF
+EOF_NFT
+			mkdir -p "$FW4_INC_DIR"
+			cat > "$FW4_INC_FILE" <<EOF_FW4
+iifname "${MAIN_IFACE}.*" accept comment "fpga_modea_fw4"
+oifname "${MAIN_IFACE}.*" accept comment "fpga_modea_fw4"
+EOF_FW4
 			if nft list chain inet fw4 forward >/dev/null 2>&1; then
-				nft list chain inet fw4 forward | grep -q "${MAIN_IFACE}.\*" || {
-					nft insert rule inet fw4 forward iifname "${MAIN_IFACE}.*" accept 2>/dev/null || true
-					nft insert rule inet fw4 forward oifname "${MAIN_IFACE}.*" accept 2>/dev/null || true
+				nft list chain inet fw4 forward | grep -Fq "fpga_modea_fw4" || {
+					nft insert rule inet fw4 forward iifname "${MAIN_IFACE}.*" accept comment "fpga_modea_fw4" 2>/dev/null || true
+					nft insert rule inet fw4 forward oifname "${MAIN_IFACE}.*" accept comment "fpga_modea_fw4" 2>/dev/null || true
 				}
 			fi
 		fi

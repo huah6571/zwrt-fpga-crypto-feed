@@ -1248,10 +1248,10 @@ index 1d15d0a..c5d4ad7 100644
  				}
 diff --git a/third_party/go-zx279133-sec/fpga_arena_batch.go b/third_party/go-zx279133-sec/fpga_arena_batch.go
 new file mode 100644
-index 0000000..9ad6b75
+index 0000000..aa36bfd
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_arena_batch.go
-@@ -0,0 +1,746 @@
+@@ -0,0 +1,764 @@
 +// SPDX-License-Identifier: MIT
 +package zx279133sec
 +
@@ -1611,6 +1611,7 @@ index 0000000..9ad6b75
 +	}
 +
 +	if hwCnt > 0 {
++		startGen := fpga.eng.reprogramGen.Load()
 +		fpga.eng.arenaBusy.Add(1)
 +		subErr := fpga.eng.arena.SubmitDescs(descs[:hwCnt])
 +		fpga.eng.arenaBusy.Add(-1)
@@ -1621,7 +1622,8 @@ index 0000000..9ad6b75
 +		fpga.eng.recordWindowSuccess(1, hwCnt, hwCnt)
 +		for k := 0; k < hwCnt; k++ {
 +			if descs[k].Status != 0 {
-+				return 0, 0, ErrAuthFailed
++				_ = fpga.eng.recoverOnJobStatusFail(startGen, true)
++				return 0, 0, ErrUnavailable
 +			}
 +			tp := tagPos[k]
 +			copy(slotBuf[tp:tp+FPGATagLen], descs[k].Tag[:])
@@ -1741,6 +1743,7 @@ index 0000000..9ad6b75
 +	// executes inline in L1 cache (~1.0us, zero ioctl syscall!).
 +	useSWBypass := (nChunks == 1 && chunks[0].pLen < fpgaArenaSmallBypassBytes &&
 +		fpga.eng.arenaBusy.Load() == 0)
++	var failedMask [fpgaArenaMaxSSChunks]bool
 +
 +	if !useSWBypass {
 +		var descs [fpgaArenaMaxSSChunks]fpgaKernelJobDesc
@@ -1768,6 +1771,7 @@ index 0000000..9ad6b75
 +		}
 +
 +		if hwCnt > 0 {
++			startGen := fpga.eng.reprogramGen.Load()
 +			fpga.eng.arenaBusy.Add(1)
 +			subErr := fpga.eng.arena.SubmitDescs(descs[:hwCnt])
 +			fpga.eng.arenaBusy.Add(-1)
@@ -1776,11 +1780,17 @@ index 0000000..9ad6b75
 +				return 0, subErr
 +			}
 +			fpga.eng.recordWindowSuccess(1, hwCnt, hwCnt)
++			anyFail := false
 +			for k := 0; k < hwCnt; k++ {
 +				if descs[k].Status != 0 {
-+					return 0, ErrAuthFailed
++					failedMask[descChunkIdx[k]] = true
++					anyFail = true
++				} else {
++					fpga.statsBucket().rx.recordHW(chunks[descChunkIdx[k]].pLen)
 +				}
-+				fpga.statsBucket().rx.recordHW(chunks[descChunkIdx[k]].pLen)
++			}
++			if anyFail && !fpga.eng.recoverOnJobStatusFail(startGen, false) {
++				return 0, ErrAuthFailed
 +			}
 +		}
 +	}
@@ -1796,7 +1806,7 @@ index 0000000..9ad6b75
 +			continue
 +		}
 +		var plain []byte
-+		if useSWBypass {
++		if useSWBypass || failedMask[i] {
 +			var err error
 +			plain, err = fpga.soft.Open(slotBuf[c.pos:c.pos], c.nonce[:], slotBuf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
 +			if err != nil {
@@ -1955,15 +1965,23 @@ index 0000000..9ad6b75
 +			hwCnt++
 +		}
 +	}
++	var trFailed [16]bool
 +	if hwCnt > 0 {
++		startGen := fpga.eng.reprogramGen.Load()
 +		if err := fpga.eng.SubmitJobs(jobs[:hwCnt]); err != nil {
 +			return r.readIntoSoftware(nonce, dst, src)
 +		}
++		anyFail := false
 +		for k := 0; k < hwCnt; k++ {
 +			if jobs[k].Status != 0 {
-+				return 0, ErrAuthFailed
++				trFailed[jobChunk[k]] = true
++				anyFail = true
++			} else {
++				fpga.statsBucket().rx.recordHW(chunks[jobChunk[k]].pLen)
 +			}
-+			fpga.statsBucket().rx.recordHW(chunks[jobChunk[k]].pLen)
++		}
++		if anyFail && !fpga.eng.recoverOnJobStatusFail(startGen, false) {
++			return 0, ErrAuthFailed
 +		}
 +	}
 +
@@ -1971,7 +1989,7 @@ index 0000000..9ad6b75
 +	for i := 0; i < nChunks; i++ {
 +		c := &chunks[i]
 +		var plain []byte
-+		if c.pLen < fpga.minBytes {
++		if c.pLen < fpga.minBytes || trFailed[i] {
 +			var err error
 +			plain, err = fpga.soft.Open(buf[c.pos:c.pos], c.nonce[:], buf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
 +			if err != nil {
@@ -2000,10 +2018,10 @@ index 0000000..9ad6b75
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_arena_linux.go b/third_party/go-zx279133-sec/fpga_arena_linux.go
 new file mode 100644
-index 0000000..84ba91b
+index 0000000..c2590eb
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_arena_linux.go
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,432 @@
 +//go:build linux
 +
 +// SPDX-License-Identifier: MIT
@@ -2118,6 +2136,8 @@ index 0000000..84ba91b
 +	submitHook      func([]fpgaKernelJobDesc) error
 +	submitAsyncHook func([]fpgaKernelJobDesc) (uint32, error)
 +	reapHook        func(uint32, []fpgaKernelJobDesc) error
++	ctrlHook        func(addr uint16, write bool, val uint32) (uint32, error)
++	setKeyHook      func(slot uint16, alg uint8, valid bool, key []byte) error
 +}
 +
 +func openFPGAArenaDevice() (*fpgaArenaDevice, error) {
@@ -2256,6 +2276,12 @@ index 0000000..84ba91b
 +}
 +
 +func (d *fpgaArenaDevice) CtrlRead(addr uint16) (uint32, error) {
++	if d.ctrlHook != nil {
++		return d.ctrlHook(addr, false, 0)
++	}
++	if d.file == nil {
++		return 0, ErrUnavailable
++	}
 +	req := fpgaKernelCtrlReq{Addr: addr, Write: 0}
 +	for {
 +		_, _, errno := syscall.Syscall(
@@ -2275,6 +2301,13 @@ index 0000000..84ba91b
 +}
 +
 +func (d *fpgaArenaDevice) CtrlWrite(addr uint16, val uint32) error {
++	if d.ctrlHook != nil {
++		_, err := d.ctrlHook(addr, true, val)
++		return err
++	}
++	if d.file == nil {
++		return ErrUnavailable
++	}
 +	req := fpgaKernelCtrlReq{Addr: addr, Write: 1, Val: val}
 +	for {
 +		_, _, errno := syscall.Syscall(
@@ -2294,6 +2327,12 @@ index 0000000..84ba91b
 +}
 +
 +func (d *fpgaArenaDevice) SetKey(slot uint16, alg uint8, valid bool, key []byte) error {
++	if d.setKeyHook != nil {
++		return d.setKeyHook(slot, alg, valid, key)
++	}
++	if d.file == nil {
++		return ErrUnavailable
++	}
 +	var req fpgaKernelKeyReq
 +	req.Slot = slot
 +	req.Alg = alg
@@ -2722,10 +2761,10 @@ index 0000000..b5c725a
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_engine.go b/third_party/go-zx279133-sec/fpga_engine.go
 new file mode 100644
-index 0000000..a30480a
+index 0000000..c4ae0e8
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_engine.go
-@@ -0,0 +1,1195 @@
+@@ -0,0 +1,1330 @@
 +// SPDX-License-Identifier: MIT
 +package zx279133sec
 +
@@ -2778,6 +2817,9 @@ index 0000000..a30480a
 +	cooldownUntil  atomic.Int64
 +	needReprobe    atomic.Bool
 +	everSentData   atomic.Bool
++	recoverMu      sync.Mutex
++	scratchStamped atomic.Bool
++	reprogramGen   atomic.Uint64
 +}
 +
 +var (
@@ -2926,6 +2968,7 @@ index 0000000..a30480a
 +		reqCh:     make(chan *fpgaPendingReq, 256),
 +		stopCh:    make(chan struct{}),
 +	}
++	eng.stampScratchBestEffort()
 +	eng.wg.Add(1)
 +	go eng.workerLoop()
 +	fpgaGlobalEngine = eng
@@ -3052,7 +3095,66 @@ index 0000000..a30480a
 +	return e.tr.CtrlWrite(FPGARegKeyMeta, meta)
 +}
 +
++func (e *FPGAEngine) stampScratchBestEffort() {
++	if e == nil {
++		return
++	}
++	if err := e.ctrlWrite(FPGARegScratch, fpgaScratchMagic); err == nil {
++		e.scratchStamped.Store(true)
++	}
++}
++
++func (e *FPGAEngine) hasActiveSlots() bool {
++	e.slotMu.Lock()
++	defer e.slotMu.Unlock()
++	for i := 0; i < FPGAModeBMaxKeySlots; i++ {
++		if e.slots[i].inUse {
++			return true
++		}
++	}
++	return false
++}
++
++func (e *FPGAEngine) reprogramAllShadowSlotsLocked() error {
++	type activeEntry struct {
++		slot uint16
++		alg  uint8
++		key  [32]byte
++		klen uint8
++	}
++	var list []activeEntry
++	e.slotMu.Lock()
++	for i := 0; i < FPGAModeBMaxKeySlots; i++ {
++		if e.slots[i].inUse {
++			list = append(list, activeEntry{
++				slot: uint16(i),
++				alg:  e.slots[i].alg,
++				key:  e.slots[i].key,
++				klen: e.slots[i].keyLen,
++			})
++		}
++	}
++	e.slotMu.Unlock()
++	for idx := range list {
++		it := &list[idx]
++		if wErr := e.writeKeyEntryHardware(it.slot, it.alg, true, it.key[:it.klen]); wErr != nil {
++			return wErr
++		}
++	}
++	e.stampScratchBestEffort()
++	if len(list) > 0 {
++		e.reprogramGen.Add(1)
++		fpgaStats.keyReprograms.Add(1)
++	}
++	return nil
++}
++
 +func (e *FPGAEngine) maybeRecoverAfterReset() error {
++	if !e.needReprobe.Load() {
++		return nil
++	}
++	e.recoverMu.Lock()
++	defer e.recoverMu.Unlock()
 +	if !e.needReprobe.Load() {
 +		return nil
 +	}
@@ -3060,42 +3162,62 @@ index 0000000..a30480a
 +	if err != nil || !isSupportedFPGAMagicVer(ver) {
 +		return ErrUnavailable
 +	}
-+	rxCnt, err := e.ctrlRead(FPGARegRxDataCount)
-+	if err != nil {
-+		return err
++	needReprog := false
++	if e.scratchStamped.Load() {
++		if sc, sErr := e.ctrlRead(FPGARegScratch); sErr == nil && sc != fpgaScratchMagic {
++			needReprog = true
++		}
 +	}
-+	if e.everSentData.Load() && rxCnt == 0 {
-+		type activeEntry struct {
-+			slot uint16
-+			alg  uint8
-+			key  [32]byte
-+			klen uint8
++	if !needReprog && e.everSentData.Load() {
++		rxCnt, rErr := e.ctrlRead(FPGARegRxDataCount)
++		if rErr != nil {
++			return rErr
 +		}
-+		var list []activeEntry
-+		e.slotMu.Lock()
-+		for i := 0; i < FPGAModeBMaxKeySlots; i++ {
-+			if e.slots[i].inUse {
-+				list = append(list, activeEntry{
-+					slot: uint16(i),
-+					alg:  e.slots[i].alg,
-+					key:  e.slots[i].key,
-+					klen: e.slots[i].keyLen,
-+				})
-+			}
++		if rxCnt == 0 {
++			needReprog = true
 +		}
-+		e.slotMu.Unlock()
-+		for idx := range list {
-+			it := &list[idx]
-+			if wErr := e.writeKeyEntryHardware(it.slot, it.alg, true, it.key[:it.klen]); wErr != nil {
-+				return wErr
-+			}
-+		}
-+		if len(list) > 0 {
-+			fpgaStats.keyReprograms.Add(1)
++	}
++	if needReprog {
++		if err := e.reprogramAllShadowSlotsLocked(); err != nil {
++			return err
 +		}
 +	}
 +	e.needReprobe.Store(false)
 +	return nil
++}
++
++func (e *FPGAEngine) recoverOnJobStatusFail(startGen uint64, hasEncryptFail bool) bool {
++	if e == nil || !e.hasActiveSlots() {
++		return false
++	}
++	if e.reprogramGen.Load() != startGen {
++		return true
++	}
++	e.recoverMu.Lock()
++	defer e.recoverMu.Unlock()
++	if e.reprogramGen.Load() != startGen {
++		return true
++	}
++	ver, err := e.ctrlRead(FPGARegMagicVer)
++	if err != nil || !isSupportedFPGAMagicVer(ver) {
++		return false
++	}
++	needReprog := false
++	if e.scratchStamped.Load() {
++		if sc, sErr := e.ctrlRead(FPGARegScratch); sErr == nil && sc != fpgaScratchMagic {
++			needReprog = true
++		}
++	} else if hasEncryptFail {
++		needReprog = true
++	}
++	if !needReprog {
++		return false
++	}
++	if err := e.reprogramAllShadowSlotsLocked(); err != nil {
++		return false
++	}
++	e.needReprobe.Store(false)
++	return true
 +}
 +
 +func (e *FPGAEngine) allocSlot(alg uint8, key []byte) (uint16, error) {
@@ -3135,6 +3257,9 @@ index 0000000..a30480a
 +		return 0, err
 +	}
 +
++	if !e.scratchStamped.Load() {
++		e.stampScratchBestEffort()
++	}
 +	fpgaStats.activeSlots.Add(1)
 +	fpgaStats.totalAllocated.Add(1)
 +	return uint16(chosen), nil
@@ -3611,6 +3736,7 @@ index 0000000..a30480a
 +		inData = cp
 +	}
 +
++	startGen := a.eng.reprogramGen.Load()
 +	if a.eng.arena != nil {
 +		jb := FPGAJob{
 +			KeyID:   a.slot,
@@ -3621,10 +3747,13 @@ index 0000000..a30480a
 +			OutData: out[:pLen],
 +		}
 +		copy(jb.Nonce[:], nonce)
-+		if err := a.eng.submitArenaCoalesced(&jb); err == nil && jb.Status == 0 {
-+			copy(out[pLen:], jb.OutTag[:])
-+			a.statsBucket().tx.recordHW(pLen)
-+			return ret
++		if err := a.eng.submitArenaCoalesced(&jb); err == nil {
++			if jb.Status == 0 {
++				copy(out[pLen:], jb.OutTag[:])
++				a.statsBucket().tx.recordHW(pLen)
++				return ret
++			}
++			_ = a.eng.recoverOnJobStatusFail(startGen, true)
 +		}
 +		a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
 +		return a.fallback.Seal(dst, nonce, inData, additionalData)
@@ -3645,10 +3774,13 @@ index 0000000..a30480a
 +
 +	select {
 +	case a.eng.reqCh <- req:
-+		if err := <-req.done; err == nil && req.job.Status == 0 {
-+			copy(out[pLen:], req.job.OutTag[:])
-+			a.statsBucket().tx.recordHW(pLen)
-+			return ret
++		if err := <-req.done; err == nil {
++			if req.job.Status == 0 {
++				copy(out[pLen:], req.job.OutTag[:])
++				a.statsBucket().tx.recordHW(pLen)
++				return ret
++			}
++			_ = a.eng.recoverOnJobStatusFail(startGen, true)
 +		}
 +		a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
 +		return a.fallback.Seal(dst, nonce, inData, additionalData)
@@ -3686,6 +3818,7 @@ index 0000000..a30480a
 +		ctData = cp
 +	}
 +
++	startGen := a.eng.reprogramGen.Load()
 +	if a.eng.arena != nil {
 +		jb := FPGAJob{
 +			KeyID:   a.slot,
@@ -3699,12 +3832,14 @@ index 0000000..a30480a
 +		copy(jb.Tag[:], ciphertext[pLen:])
 +		err := a.eng.submitArenaCoalesced(&jb)
 +		if err == nil {
-+			if jb.Status != 0 {
++			if jb.Status == 0 {
++				a.statsBucket().rx.recordHW(pLen)
++				return ret, nil
++			}
++			if !a.eng.recoverOnJobStatusFail(startGen, false) {
 +				clear(out)
 +				return nil, ErrAuthFailed
 +			}
-+			a.statsBucket().rx.recordHW(pLen)
-+			return ret, nil
 +		}
 +		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
 +		if len(ctData) == pLen && &ctData[0] != &ciphertext[0] {
@@ -3734,12 +3869,14 @@ index 0000000..a30480a
 +	case a.eng.reqCh <- req:
 +		err := <-req.done
 +		if err == nil {
-+			if req.job.Status != 0 {
++			if req.job.Status == 0 {
++				a.statsBucket().rx.recordHW(pLen)
++				return ret, nil
++			}
++			if !a.eng.recoverOnJobStatusFail(startGen, false) {
 +				clear(out)
 +				return nil, ErrAuthFailed
 +			}
-+			a.statsBucket().rx.recordHW(pLen)
-+			return ret, nil
 +		}
 +		a.statsBucket().rx.recordSW(pLen, FallbackIOCTLErr)
 +		if len(ctData) == pLen && &ctData[0] != &ciphertext[0] {
@@ -3805,6 +3942,7 @@ index 0000000..a30480a
 +	if len(jobs) == 0 {
 +		return nil
 +	}
++	startGen := a.eng.reprogramGen.Load()
 +	if err := a.eng.SubmitJobs(jobs); err != nil {
 +		for k, idx := range jobItemIdx {
 +			it := &items[idx]
@@ -3813,9 +3951,24 @@ index 0000000..a30480a
 +		}
 +		return nil
 +	}
++	hasFail := false
++	for k := range jobs {
++		if jobs[k].Status != 0 {
++			hasFail = true
++			break
++		}
++	}
++	if hasFail {
++		_ = a.eng.recoverOnJobStatusFail(startGen, true)
++	}
 +	for k, idx := range jobItemIdx {
 +		it := &items[idx]
 +		pLen := len(jobs[k].Data)
++		if jobs[k].Status != 0 {
++			it.Dst = a.fallback.Seal(it.Dst[:0], it.Nonce, jobs[k].Data, it.AAD)
++			a.statsBucket().tx.recordSW(pLen, FallbackIOCTLErr)
++			continue
++		}
 +		copy(it.Dst[pLen:], jobs[k].OutTag[:])
 +		a.statsBucket().tx.recordHW(pLen)
 +	}
@@ -3880,6 +4033,7 @@ index 0000000..a30480a
 +	if len(jobs) == 0 {
 +		return nil
 +	}
++	startGen := a.eng.reprogramGen.Load()
 +	if err := a.eng.SubmitJobs(jobs); err != nil {
 +		for k, idx := range jobItemIdx {
 +			it := &items[idx]
@@ -3895,11 +4049,31 @@ index 0000000..a30480a
 +		}
 +		return nil
 +	}
++	hasFail := false
 +	for k := range jobs {
 +		if jobs[k].Status != 0 {
++			hasFail = true
++			break
++		}
++	}
++	if hasFail && !a.eng.recoverOnJobStatusFail(startGen, false) {
++		return ErrAuthFailed
++	}
++	for k, idx := range jobItemIdx {
++		if jobs[k].Status == 0 {
++			a.statsBucket().rx.recordHW(len(jobs[k].Data))
++			continue
++		}
++		it := &items[idx]
++		full := make([]byte, len(jobs[k].Data)+FPGATagLen)
++		copy(full, jobs[k].Data)
++		copy(full[len(jobs[k].Data):], jobs[k].Tag[:])
++		res, oErr := a.fallback.Open(it.Dst[:0], it.Nonce, full, it.AAD)
++		if oErr != nil {
 +			return ErrAuthFailed
 +		}
-+		a.statsBucket().rx.recordHW(len(jobs[k].Data))
++		it.Dst = res
++		a.statsBucket().rx.recordSW(len(jobs[k].Data), FallbackIOCTLErr)
 +	}
 +	return nil
 +}
@@ -3923,10 +4097,10 @@ index 0000000..a30480a
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_ss_async.go b/third_party/go-zx279133-sec/fpga_ss_async.go
 new file mode 100644
-index 0000000..c607479
+index 0000000..ee0d8f8
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_ss_async.go
-@@ -0,0 +1,719 @@
+@@ -0,0 +1,731 @@
 +//go:build linux
 +
 +// SPDX-License-Identifier: MIT
@@ -3957,6 +4131,7 @@ index 0000000..c607479
 +	wireBytes int
 +	hwCnt     int
 +	cookie    uint32
++	startGen  uint64
 +	isAsync   bool
 +	curNonce  [12]byte
 +	descs     [fpgaAsyncMaxChunks]fpgaKernelJobDesc
@@ -4044,6 +4219,7 @@ index 0000000..c607479
 +		return nil, false, ErrInvalidArg
 +	}
 +	if s.hwCnt > 0 {
++		s.startGen = fpga.eng.reprogramGen.Load()
 +		fpga.eng.arenaBusy.Add(1)
 +		cookie, isAsync, err := fpga.eng.arena.SubmitDescsAsync(s.descs[:s.hwCnt])
 +		if !isAsync {
@@ -4076,7 +4252,8 @@ index 0000000..c607479
 +	fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
 +	for k := 0; k < s.hwCnt; k++ {
 +		if s.descs[k].Status != 0 {
-+			return ErrAuthFailed
++			_ = fpga.eng.recoverOnJobStatusFail(s.startGen, true)
++			return ErrUnavailable
 +		}
 +		tp := s.tagPos[k]
 +		copy(s.slotBuf[tp:tp+FPGATagLen], s.descs[k].Tag[:])
@@ -4160,8 +4337,9 @@ index 0000000..c607479
 +	fpga    *fpgaAEAD
 +	slotOff uint32
 +	slotBuf []byte
-+	cookie  uint32
-+	isAsync bool
++	cookie   uint32
++	startGen uint64
++	isAsync  bool
 +	useSW   bool
 +	nChunks int
 +	hwCnt   int
@@ -4273,6 +4451,7 @@ index 0000000..c607479
 +			s.hwCnt++
 +		}
 +		if s.hwCnt > 0 {
++			s.startGen = fpga.eng.reprogramGen.Load()
 +			fpga.eng.arenaBusy.Add(1)
 +			cookie, isAsync, err := fpga.eng.arena.SubmitDescsAsync(s.descs[:s.hwCnt])
 +			if !isAsync {
@@ -4292,6 +4471,7 @@ index 0000000..c607479
 +
 +func finishAsyncRXSlot(s *fpgaAsyncRXSlot) ([]byte, error) {
 +	fpga := s.fpga
++	var failedMask [fpgaAsyncMaxChunks]bool
 +	if !s.useSW && s.hwCnt > 0 {
 +		if s.isAsync {
 +			err := fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
@@ -4303,11 +4483,17 @@ index 0000000..c607479
 +			}
 +		}
 +		fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
++		anyFail := false
 +		for k := 0; k < s.hwCnt; k++ {
 +			if s.descs[k].Status != 0 {
-+				return nil, ErrAuthFailed
++				failedMask[s.descIdx[k]] = true
++				anyFail = true
++			} else {
++				fpga.statsBucket().rx.recordHW(s.chunks[s.descIdx[k]].pLen)
 +			}
-+			fpga.statsBucket().rx.recordHW(s.chunks[s.descIdx[k]].pLen)
++		}
++		if anyFail && !fpga.eng.recoverOnJobStatusFail(s.startGen, false) {
++			return nil, ErrAuthFailed
 +		}
 +	}
 +
@@ -4323,7 +4509,7 @@ index 0000000..c607479
 +			continue
 +		}
 +		var plain []byte
-+		if s.useSW {
++		if s.useSW || failedMask[i] {
 +			var err error
 +			plain, err = fpga.soft.Open(s.slotBuf[c.pos:c.pos], c.nonce[:], s.slotBuf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
 +			if err != nil {
@@ -4648,10 +4834,10 @@ index 0000000..c607479
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_test.go b/third_party/go-zx279133-sec/fpga_test.go
 new file mode 100644
-index 0000000..f025921
+index 0000000..c39179d
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_test.go
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,694 @@
 +// SPDX-License-Identifier: MIT
 +package zx279133sec
 +
@@ -4678,6 +4864,7 @@ index 0000000..f025921
 +		key   [32]byte
 +	}
 +	rxDataCount uint32
++	scratch     uint32
 +	failNextWin atomic.Int32
 +}
 +
@@ -4694,6 +4881,7 @@ index 0000000..f025921
 +	m.mu.Lock()
 +	defer m.mu.Unlock()
 +	m.rxDataCount = 0
++	m.scratch = 0
 +	for i := range m.slots {
 +		m.slots[i].valid = false
 +		clear(m.slots[i].key[:])
@@ -4708,6 +4896,8 @@ index 0000000..f025921
 +		return FPGAMagicVerM4, nil
 +	case FPGARegRxDataCount:
 +		return m.rxDataCount, nil
++	case FPGARegScratch:
++		return m.scratch, nil
 +	case FPGARegCryptoCap:
 +		return 0x00030007, nil // AES-128-GCM | AES-256-GCM | ChaCha20-Poly1305
 +	default:
@@ -4718,6 +4908,10 @@ index 0000000..f025921
 +func (m *rtlSimFPGATransport) CtrlWrite(addr uint16, val uint32) error {
 +	m.mu.Lock()
 +	defer m.mu.Unlock()
++	if addr == FPGARegScratch {
++		m.scratch = val
++		return nil
++	}
 +	if addr >= FPGARegKeyDataBase && addr < FPGARegKeyDataBase+32 && (addr&3) == 0 {
 +		m.stagingKey[(addr-FPGARegKeyDataBase)/4] = val
 +		return nil
@@ -4806,7 +5000,7 @@ index 0000000..f025921
 +
 +			aead, ok := m.buildSlotAEADLocked(keyID, alg)
 +			if !ok {
-+				rx[off+3] = 0x02 // invalid key slot
++				rx[off+3] = 0x01 // RTL aead_engine ST_BAD -> done_auth_ok=0 -> job_status=0x01
 +				clear(rx[dataPos : tagPos+16])
 +			} else if !decrypt {
 +				sealed := aead.Seal(nil, nonce, tx[dataPos:dataPos+dataLen], aad)
@@ -5231,6 +5425,113 @@ index 0000000..f025921
 +		t.Fatalf("mismatch or leaked slots: match=%v free=%d", bytes.Equal(got, plain), dev.FreeSlotCount())
 +	}
 +}
++
++func TestFPGAHotReloadZeroTimeoutAndSealArenaBatch(t *testing.T) {
++	t.Setenv(EnvPrismFPGAOffload, "all")
++	sim := newRTLSimFPGATransport()
++	cleanup := SetFPGATransportForTest(sim)
++	defer cleanup()
++
++	k256 := bytes.Repeat([]byte{0x9a}, 32)
++	kCha := bytes.Repeat([]byte{0xbc}, 32)
++
++	a256, hw1, err := NewFPGAAESGCM(k256, nil)
++	if err != nil || !hw1 {
++		t.Fatalf("NewFPGAAESGCM: hw=%v err=%v", hw1, err)
++	}
++	defer CloseAEAD(a256)
++
++	aCha, hw2, err := NewFPGAChaCha20Poly1305(kCha, nil)
++	if err != nil || !hw2 {
++		t.Fatalf("NewFPGAChaCha20Poly1305: hw=%v err=%v", hw2, err)
++	}
++	defer CloseAEAD(aCha)
++
++	ba, ok := aCha.(ArenaBatchAEAD)
++	if !ok {
++		t.Fatalf("expected fpgaAEAD to implement ArenaBatchAEAD")
++	}
++
++	// Pre-encrypt valid ciphertexts BEFORE hot bitstream reload.
++	var n0, n1 [12]byte
++	n1[0] = 1
++	pt0 := bytes.Repeat([]byte{0x33}, 512)
++	pt1 := bytes.Repeat([]byte{0x44}, 640)
++	ct0Before := a256.Seal(nil, n0[:], pt0, []byte("aad0"))
++	ct1Before := aCha.Seal(nil, n1[:], pt1, []byte("aad1"))
++
++	// Simulate LuCI "reload_bitstream" with ZERO transport timeout (FPGA replies immediately with Status=0x01)
++	// and non-zero rxDataCount (e.g. boot KAT ran right after bitstream reload).
++	sim.simulateHotReset()
++	sim.mu.Lock()
++	sim.rxDataCount = 7
++	sim.mu.Unlock()
++
++	// 1. Concurrent Decrypt (Open) right after zero-timeout hot reload MUST recover keys & succeed without ErrAuthFailed!
++	var wg sync.WaitGroup
++	for g := 0; g < 12; g++ {
++		wg.Add(1)
++		go func(id int) {
++			defer wg.Done()
++			if id%2 == 0 {
++				got, oErr := a256.Open(nil, n0[:], ct0Before, []byte("aad0"))
++				if oErr != nil || !bytes.Equal(got, pt0) {
++					t.Errorf("post-reload concurrent Open(a256) #%d failed: %v", id, oErr)
++				}
++			} else {
++				got, oErr := aCha.Open(nil, n1[:], ct1Before, []byte("aad1"))
++				if oErr != nil || !bytes.Equal(got, pt1) {
++					t.Errorf("post-reload concurrent Open(aCha) #%d failed: %v", id, oErr)
++				}
++			}
++		}(g)
++	}
++	wg.Wait()
++
++	// 2. Subsequent HW ops run directly in FPGA hardware again, while tampered ciphertext MUST still fail with ErrAuthFailed!
++	badCT := append([]byte(nil), ct0Before...)
++	badCT[len(badCT)-1] ^= 0xff
++	if _, tErr := a256.Open(nil, n0[:], badCT, []byte("aad0")); tErr == nil {
++		t.Fatalf("tampered ciphertext must fail authentication after hot-reload recovery")
++	}
++
++	// 3. Simulate a SECOND zero-timeout hot reload right before SealArenaBatch & OpenArenaBatch!
++	sim.simulateHotReset()
++	items := make([]AEADBatchItem, 4)
++	var nonces [4][12]byte
++	for i := range items {
++		nonces[i][0] = byte(0x20 + i)
++		items[i] = AEADBatchItem{
++			Nonce:     nonces[i][:],
++			Plaintext: bytes.Repeat([]byte{byte(0x60 + i)}, 400),
++			AAD:       []byte("batch-aad"),
++		}
++	}
++	if err := ba.SealArenaBatch(items); err != nil {
++		t.Fatalf("SealArenaBatch across hot reload failed: %v", err)
++	}
++	// Verify every batch item produced a valid authentic tag (not zeroed!) and OpenArenaBatch succeeds even across another hot reload!
++	sim.simulateHotReset()
++	decItems := make([]AEADBatchItem, len(items))
++	for i := range items {
++		decItems[i] = AEADBatchItem{
++			Nonce:      nonces[i][:],
++			Ciphertext: items[i].Dst,
++			AAD:        []byte("batch-aad"),
++		}
++	}
++	if err := ba.OpenArenaBatch(decItems); err != nil {
++		t.Fatalf("OpenArenaBatch across hot reload failed: %v", err)
++	}
++	for i := range decItems {
++		if !bytes.Equal(decItems[i].Dst, items[i].Plaintext) {
++			t.Fatalf("batch item %d plaintext mismatch after hot-reload recovery", i)
++		}
++	}
++	if SnapshotFPGATelemetry().KeyReprograms < 3 {
++		t.Fatalf("expected >=3 key reprograms, got %d", SnapshotFPGATelemetry().KeyReprograms)
++	}
++}
 diff --git a/third_party/go-zx279133-sec/fpga_transport_linux.go b/third_party/go-zx279133-sec/fpga_transport_linux.go
 new file mode 100644
 index 0000000..6fd070a
@@ -5527,10 +5828,10 @@ index 0000000..bffcc18
 +}
 diff --git a/third_party/go-zx279133-sec/fpga_wire.go b/third_party/go-zx279133-sec/fpga_wire.go
 new file mode 100644
-index 0000000..24a2959
+index 0000000..195f182
 --- /dev/null
 +++ b/third_party/go-zx279133-sec/fpga_wire.go
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,313 @@
 +// SPDX-License-Identifier: MIT
 +package zx279133sec
 +
@@ -5551,7 +5852,11 @@ index 0000000..24a2959
 +	FPGACtrlOpWrite uint8 = 0x02
 +
 +	FPGARegMagicVer    uint16 = 0x0000
++	FPGARegCtrl        uint16 = 0x0004
 +	FPGARegRxDataCount uint16 = 0x0010
++	FPGARegScratch     uint16 = 0x0020
++
++	fpgaScratchMagic uint32 = 0x5a54e90c
 +	FPGARegCryptoCap   uint16 = 0x0030
 +	FPGARegKeyDataBase uint16 = 0x0100
 +	FPGARegKeyMeta     uint16 = 0x0120
@@ -6327,6 +6632,19 @@ index 65f65f6..1528b24 100644
  }
  
  // RecordOpHW records a hardware-executed operation for external/mock test backends.
+diff --git a/third_party/go-zx279133-sec/uapi.go b/third_party/go-zx279133-sec/uapi.go
+index 49d1f14..6c77832 100644
+--- a/third_party/go-zx279133-sec/uapi.go
++++ b/third_party/go-zx279133-sec/uapi.go
+@@ -38,7 +38,7 @@ const (
+ 	DirDecrypt            = 1
+ 	MaxBatch              = 64
+ 	MaxKeySize            = 64
+-	MaxSessions           = 256
++	MaxSessions           = 1024
+ 	DefaultSlotSize       = 65536
+ 	MaxDataLen            = 65280
+ 	DefaultArenaSize      = 2 * 1024 * 1024 // 32 * 64 KiB concurrent zero-copy slots
 diff --git a/transport/openvpn/data.go b/transport/openvpn/data.go
 index 5b8ec9f..807e59b 100644
 --- a/transport/openvpn/data.go

@@ -24,6 +24,7 @@ type rtlSimFPGATransport struct {
 		key   [32]byte
 	}
 	rxDataCount uint32
+	scratch     uint32
 	failNextWin atomic.Int32
 }
 
@@ -40,6 +41,7 @@ func (m *rtlSimFPGATransport) simulateHotReset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rxDataCount = 0
+	m.scratch = 0
 	for i := range m.slots {
 		m.slots[i].valid = false
 		clear(m.slots[i].key[:])
@@ -54,6 +56,8 @@ func (m *rtlSimFPGATransport) CtrlRead(addr uint16) (uint32, error) {
 		return FPGAMagicVerM4, nil
 	case FPGARegRxDataCount:
 		return m.rxDataCount, nil
+	case FPGARegScratch:
+		return m.scratch, nil
 	case FPGARegCryptoCap:
 		return 0x00030007, nil // AES-128-GCM | AES-256-GCM | ChaCha20-Poly1305
 	default:
@@ -64,6 +68,10 @@ func (m *rtlSimFPGATransport) CtrlRead(addr uint16) (uint32, error) {
 func (m *rtlSimFPGATransport) CtrlWrite(addr uint16, val uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if addr == FPGARegScratch {
+		m.scratch = val
+		return nil
+	}
 	if addr >= FPGARegKeyDataBase && addr < FPGARegKeyDataBase+32 && (addr&3) == 0 {
 		m.stagingKey[(addr-FPGARegKeyDataBase)/4] = val
 		return nil
@@ -152,7 +160,7 @@ func (m *rtlSimFPGATransport) ExchangeBatchWindow(txFrames [][]byte, rxBufs [][]
 
 			aead, ok := m.buildSlotAEADLocked(keyID, alg)
 			if !ok {
-				rx[off+3] = 0x02 // invalid key slot
+				rx[off+3] = 0x01 // RTL aead_engine ST_BAD -> done_auth_ok=0 -> job_status=0x01
 				clear(rx[dataPos : tagPos+16])
 			} else if !decrypt {
 				sealed := aead.Seal(nil, nonce, tx[dataPos:dataPos+dataLen], aad)
@@ -575,5 +583,112 @@ func TestFPGAArenaAsyncRing16AndZeroCopyDirectSlice(t *testing.T) {
 	r.Close()
 	if !bytes.Equal(got, plain) || dev.FreeSlotCount() != 16 {
 		t.Fatalf("mismatch or leaked slots: match=%v free=%d", bytes.Equal(got, plain), dev.FreeSlotCount())
+	}
+}
+
+func TestFPGAHotReloadZeroTimeoutAndSealArenaBatch(t *testing.T) {
+	t.Setenv(EnvPrismFPGAOffload, "all")
+	sim := newRTLSimFPGATransport()
+	cleanup := SetFPGATransportForTest(sim)
+	defer cleanup()
+
+	k256 := bytes.Repeat([]byte{0x9a}, 32)
+	kCha := bytes.Repeat([]byte{0xbc}, 32)
+
+	a256, hw1, err := NewFPGAAESGCM(k256, nil)
+	if err != nil || !hw1 {
+		t.Fatalf("NewFPGAAESGCM: hw=%v err=%v", hw1, err)
+	}
+	defer CloseAEAD(a256)
+
+	aCha, hw2, err := NewFPGAChaCha20Poly1305(kCha, nil)
+	if err != nil || !hw2 {
+		t.Fatalf("NewFPGAChaCha20Poly1305: hw=%v err=%v", hw2, err)
+	}
+	defer CloseAEAD(aCha)
+
+	ba, ok := aCha.(ArenaBatchAEAD)
+	if !ok {
+		t.Fatalf("expected fpgaAEAD to implement ArenaBatchAEAD")
+	}
+
+	// Pre-encrypt valid ciphertexts BEFORE hot bitstream reload.
+	var n0, n1 [12]byte
+	n1[0] = 1
+	pt0 := bytes.Repeat([]byte{0x33}, 512)
+	pt1 := bytes.Repeat([]byte{0x44}, 640)
+	ct0Before := a256.Seal(nil, n0[:], pt0, []byte("aad0"))
+	ct1Before := aCha.Seal(nil, n1[:], pt1, []byte("aad1"))
+
+	// Simulate LuCI "reload_bitstream" with ZERO transport timeout (FPGA replies immediately with Status=0x01)
+	// and non-zero rxDataCount (e.g. boot KAT ran right after bitstream reload).
+	sim.simulateHotReset()
+	sim.mu.Lock()
+	sim.rxDataCount = 7
+	sim.mu.Unlock()
+
+	// 1. Concurrent Decrypt (Open) right after zero-timeout hot reload MUST recover keys & succeed without ErrAuthFailed!
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			if id%2 == 0 {
+				got, oErr := a256.Open(nil, n0[:], ct0Before, []byte("aad0"))
+				if oErr != nil || !bytes.Equal(got, pt0) {
+					t.Errorf("post-reload concurrent Open(a256) #%d failed: %v", id, oErr)
+				}
+			} else {
+				got, oErr := aCha.Open(nil, n1[:], ct1Before, []byte("aad1"))
+				if oErr != nil || !bytes.Equal(got, pt1) {
+					t.Errorf("post-reload concurrent Open(aCha) #%d failed: %v", id, oErr)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// 2. Subsequent HW ops run directly in FPGA hardware again, while tampered ciphertext MUST still fail with ErrAuthFailed!
+	badCT := append([]byte(nil), ct0Before...)
+	badCT[len(badCT)-1] ^= 0xff
+	if _, tErr := a256.Open(nil, n0[:], badCT, []byte("aad0")); tErr == nil {
+		t.Fatalf("tampered ciphertext must fail authentication after hot-reload recovery")
+	}
+
+	// 3. Simulate a SECOND zero-timeout hot reload right before SealArenaBatch & OpenArenaBatch!
+	sim.simulateHotReset()
+	items := make([]AEADBatchItem, 4)
+	var nonces [4][12]byte
+	for i := range items {
+		nonces[i][0] = byte(0x20 + i)
+		items[i] = AEADBatchItem{
+			Nonce:     nonces[i][:],
+			Plaintext: bytes.Repeat([]byte{byte(0x60 + i)}, 400),
+			AAD:       []byte("batch-aad"),
+		}
+	}
+	if err := ba.SealArenaBatch(items); err != nil {
+		t.Fatalf("SealArenaBatch across hot reload failed: %v", err)
+	}
+	// Verify every batch item produced a valid authentic tag (not zeroed!) and OpenArenaBatch succeeds even across another hot reload!
+	sim.simulateHotReset()
+	decItems := make([]AEADBatchItem, len(items))
+	for i := range items {
+		decItems[i] = AEADBatchItem{
+			Nonce:      nonces[i][:],
+			Ciphertext: items[i].Dst,
+			AAD:        []byte("batch-aad"),
+		}
+	}
+	if err := ba.OpenArenaBatch(decItems); err != nil {
+		t.Fatalf("OpenArenaBatch across hot reload failed: %v", err)
+	}
+	for i := range decItems {
+		if !bytes.Equal(decItems[i].Dst, items[i].Plaintext) {
+			t.Fatalf("batch item %d plaintext mismatch after hot-reload recovery", i)
+		}
+	}
+	if SnapshotFPGATelemetry().KeyReprograms < 3 {
+		t.Fatalf("expected >=3 key reprograms, got %d", SnapshotFPGATelemetry().KeyReprograms)
 	}
 }

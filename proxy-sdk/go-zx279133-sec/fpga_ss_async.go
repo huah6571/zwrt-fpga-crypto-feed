@@ -28,6 +28,7 @@ type fpgaAsyncTXSlot struct {
 	wireBytes int
 	hwCnt     int
 	cookie    uint32
+	startGen  uint64
 	isAsync   bool
 	curNonce  [12]byte
 	descs     [fpgaAsyncMaxChunks]fpgaKernelJobDesc
@@ -115,6 +116,7 @@ func stageAsyncTXSlot(fpga *fpgaAEAD, startNonce []byte, maxChunk int, src []byt
 		return nil, false, ErrInvalidArg
 	}
 	if s.hwCnt > 0 {
+		s.startGen = fpga.eng.reprogramGen.Load()
 		fpga.eng.arenaBusy.Add(1)
 		cookie, isAsync, err := fpga.eng.arena.SubmitDescsAsync(s.descs[:s.hwCnt])
 		if !isAsync {
@@ -147,7 +149,8 @@ func finishAsyncTXSlot(fpga *fpgaAEAD, s *fpgaAsyncTXSlot) error {
 	fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
 	for k := 0; k < s.hwCnt; k++ {
 		if s.descs[k].Status != 0 {
-			return ErrAuthFailed
+			_ = fpga.eng.recoverOnJobStatusFail(s.startGen, true)
+			return ErrUnavailable
 		}
 		tp := s.tagPos[k]
 		copy(s.slotBuf[tp:tp+FPGATagLen], s.descs[k].Tag[:])
@@ -231,8 +234,9 @@ type fpgaAsyncRXSlot struct {
 	fpga    *fpgaAEAD
 	slotOff uint32
 	slotBuf []byte
-	cookie  uint32
-	isAsync bool
+	cookie   uint32
+	startGen uint64
+	isAsync  bool
 	useSW   bool
 	nChunks int
 	hwCnt   int
@@ -344,6 +348,7 @@ func (r *SSArenaReader) launchAsyncRXSlot(
 			s.hwCnt++
 		}
 		if s.hwCnt > 0 {
+			s.startGen = fpga.eng.reprogramGen.Load()
 			fpga.eng.arenaBusy.Add(1)
 			cookie, isAsync, err := fpga.eng.arena.SubmitDescsAsync(s.descs[:s.hwCnt])
 			if !isAsync {
@@ -363,6 +368,7 @@ func (r *SSArenaReader) launchAsyncRXSlot(
 
 func finishAsyncRXSlot(s *fpgaAsyncRXSlot) ([]byte, error) {
 	fpga := s.fpga
+	var failedMask [fpgaAsyncMaxChunks]bool
 	if !s.useSW && s.hwCnt > 0 {
 		if s.isAsync {
 			err := fpga.eng.arena.ReapDescsAsync(s.cookie, s.descs[:s.hwCnt])
@@ -374,11 +380,17 @@ func finishAsyncRXSlot(s *fpgaAsyncRXSlot) ([]byte, error) {
 			}
 		}
 		fpga.eng.recordWindowSuccess(1, s.hwCnt, s.hwCnt)
+		anyFail := false
 		for k := 0; k < s.hwCnt; k++ {
 			if s.descs[k].Status != 0 {
-				return nil, ErrAuthFailed
+				failedMask[s.descIdx[k]] = true
+				anyFail = true
+			} else {
+				fpga.statsBucket().rx.recordHW(s.chunks[s.descIdx[k]].pLen)
 			}
-			fpga.statsBucket().rx.recordHW(s.chunks[s.descIdx[k]].pLen)
+		}
+		if anyFail && !fpga.eng.recoverOnJobStatusFail(s.startGen, false) {
+			return nil, ErrAuthFailed
 		}
 	}
 
@@ -394,7 +406,7 @@ func finishAsyncRXSlot(s *fpgaAsyncRXSlot) ([]byte, error) {
 			continue
 		}
 		var plain []byte
-		if s.useSW {
+		if s.useSW || failedMask[i] {
 			var err error
 			plain, err = fpga.soft.Open(s.slotBuf[c.pos:c.pos], c.nonce[:], s.slotBuf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
 			if err != nil {

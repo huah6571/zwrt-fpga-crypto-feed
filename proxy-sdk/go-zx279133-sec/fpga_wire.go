@@ -18,7 +18,11 @@ const (
 	FPGACtrlOpWrite uint8 = 0x02
 
 	FPGARegMagicVer    uint16 = 0x0000
+	FPGARegCtrl        uint16 = 0x0004
 	FPGARegRxDataCount uint16 = 0x0010
+	FPGARegScratch     uint16 = 0x0020
+
+	fpgaScratchMagic uint32 = 0x5a54e90c
 	FPGARegCryptoCap   uint16 = 0x0030
 	FPGARegKeyDataBase uint16 = 0x0100
 	FPGARegKeyMeta     uint16 = 0x0120

@@ -357,6 +357,7 @@ func encodeFPGASlotChunks(
 	}
 
 	if hwCnt > 0 {
+		startGen := fpga.eng.reprogramGen.Load()
 		fpga.eng.arenaBusy.Add(1)
 		subErr := fpga.eng.arena.SubmitDescs(descs[:hwCnt])
 		fpga.eng.arenaBusy.Add(-1)
@@ -367,7 +368,8 @@ func encodeFPGASlotChunks(
 		fpga.eng.recordWindowSuccess(1, hwCnt, hwCnt)
 		for k := 0; k < hwCnt; k++ {
 			if descs[k].Status != 0 {
-				return 0, 0, ErrAuthFailed
+				_ = fpga.eng.recoverOnJobStatusFail(startGen, true)
+				return 0, 0, ErrUnavailable
 			}
 			tp := tagPos[k]
 			copy(slotBuf[tp:tp+FPGATagLen], descs[k].Tag[:])
@@ -487,6 +489,7 @@ func (r *SSArenaReader) decodeFPGASlotFrames(
 	// executes inline in L1 cache (~1.0us, zero ioctl syscall!).
 	useSWBypass := (nChunks == 1 && chunks[0].pLen < fpgaArenaSmallBypassBytes &&
 		fpga.eng.arenaBusy.Load() == 0)
+	var failedMask [fpgaArenaMaxSSChunks]bool
 
 	if !useSWBypass {
 		var descs [fpgaArenaMaxSSChunks]fpgaKernelJobDesc
@@ -514,6 +517,7 @@ func (r *SSArenaReader) decodeFPGASlotFrames(
 		}
 
 		if hwCnt > 0 {
+			startGen := fpga.eng.reprogramGen.Load()
 			fpga.eng.arenaBusy.Add(1)
 			subErr := fpga.eng.arena.SubmitDescs(descs[:hwCnt])
 			fpga.eng.arenaBusy.Add(-1)
@@ -522,11 +526,17 @@ func (r *SSArenaReader) decodeFPGASlotFrames(
 				return 0, subErr
 			}
 			fpga.eng.recordWindowSuccess(1, hwCnt, hwCnt)
+			anyFail := false
 			for k := 0; k < hwCnt; k++ {
 				if descs[k].Status != 0 {
-					return 0, ErrAuthFailed
+					failedMask[descChunkIdx[k]] = true
+					anyFail = true
+				} else {
+					fpga.statsBucket().rx.recordHW(chunks[descChunkIdx[k]].pLen)
 				}
-				fpga.statsBucket().rx.recordHW(chunks[descChunkIdx[k]].pLen)
+			}
+			if anyFail && !fpga.eng.recoverOnJobStatusFail(startGen, false) {
+				return 0, ErrAuthFailed
 			}
 		}
 	}
@@ -542,7 +552,7 @@ func (r *SSArenaReader) decodeFPGASlotFrames(
 			continue
 		}
 		var plain []byte
-		if useSWBypass {
+		if useSWBypass || failedMask[i] {
 			var err error
 			plain, err = fpga.soft.Open(slotBuf[c.pos:c.pos], c.nonce[:], slotBuf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
 			if err != nil {
@@ -701,15 +711,23 @@ func (r *SSArenaReader) readIntoFPGATransport(fpga *fpgaAEAD, nonce []byte, dst 
 			hwCnt++
 		}
 	}
+	var trFailed [16]bool
 	if hwCnt > 0 {
+		startGen := fpga.eng.reprogramGen.Load()
 		if err := fpga.eng.SubmitJobs(jobs[:hwCnt]); err != nil {
 			return r.readIntoSoftware(nonce, dst, src)
 		}
+		anyFail := false
 		for k := 0; k < hwCnt; k++ {
 			if jobs[k].Status != 0 {
-				return 0, ErrAuthFailed
+				trFailed[jobChunk[k]] = true
+				anyFail = true
+			} else {
+				fpga.statsBucket().rx.recordHW(chunks[jobChunk[k]].pLen)
 			}
-			fpga.statsBucket().rx.recordHW(chunks[jobChunk[k]].pLen)
+		}
+		if anyFail && !fpga.eng.recoverOnJobStatusFail(startGen, false) {
+			return 0, ErrAuthFailed
 		}
 	}
 
@@ -717,7 +735,7 @@ func (r *SSArenaReader) readIntoFPGATransport(fpga *fpgaAEAD, nonce []byte, dst 
 	for i := 0; i < nChunks; i++ {
 		c := &chunks[i]
 		var plain []byte
-		if c.pLen < fpga.minBytes {
+		if c.pLen < fpga.minBytes || trFailed[i] {
 			var err error
 			plain, err = fpga.soft.Open(buf[c.pos:c.pos], c.nonce[:], buf[c.pos:c.pos+c.pLen+FPGATagLen], nil)
 			if err != nil {

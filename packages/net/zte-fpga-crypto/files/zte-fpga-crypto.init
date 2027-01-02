@@ -30,7 +30,7 @@ enable_smp_rps_rfs() {
 	[ -w /proc/sys/net/ipv4/tcp_rmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
 	[ -w /proc/sys/net/ipv4/tcp_wmem ] && echo "4096 262144 4194304" > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
 	if command -v ethtool >/dev/null 2>&1; then
-		for dev in eth0 lan1 lan2 lan3 lan4 br-lan; do
+		for dev in eth0 eth1 wan lan1 lan2 lan3 lan4 lan5 br-lan; do
 			[ -d "/sys/class/net/$dev" ] || continue
 			ethtool -K "$dev" gro on gso on 2>/dev/null || true
 		done
@@ -151,7 +151,17 @@ apply_fpga_runtime() {
 	[ "$mode_b" -eq 1 ] && ctrl_val=$((ctrl_val | 4))
 	[ "$mode_a" -eq 1 ] && ctrl_val=$((ctrl_val | 8))
 	[ "$qos" = "modea" ] && ctrl_val=$((ctrl_val | 16))
-	"$FPGACTL" --iface "$iface" --dst-mac "$fpga_mac" write 0x0004 "$(printf '0x%02x' "$ctrl_val")" >/dev/null 2>&1 || true
+	if ! "$FPGACTL" --iface "$iface" --dst-mac "$fpga_mac" write 0x0004 "$(printf '0x%02x' "$ctrl_val")" >/dev/null 2>&1; then
+		short_sleep
+		if ! "$FPGACTL" --iface "$iface" --dst-mac "$fpga_mac" write 0x0004 "$(printf '0x%02x' "$ctrl_val")" >/dev/null 2>&1; then
+			logger -t zte-fpga -p daemon.warn "FPGA 2500BASE-X 0x88B6 link unresponsive on $iface (non-XC7A100T / Pango PG2L100H hardware batch?); switching FPGA to standby so BTTL SEC + NPU run undisturbed"
+			ip link set dev "$iface" down >/dev/null 2>&1 || true
+			[ -w "$FPGA_SYSFS/fpga_mode" ] && printf 'standby\n' > "$FPGA_SYSFS/fpga_mode" 2>/dev/null || true
+			printf '{"ok":false,"error":"FPGA 2500BASE-X 0x88B6 link unresponsive (non-XC7A100T / Pango PG2L100H batch)"}\n' > "$RUN_DIR/last_kat.json" 2>/dev/null || true
+			enable_smp_rps_rfs
+			return 0
+		fi
+	fi
 
 	if [ "$boot_kat" -eq 1 ]; then
 		"$FPGACTL" --iface "$iface" --dst-mac "$fpga_mac" kat-json > "$RUN_DIR/last_kat.json" 2>/dev/null || true

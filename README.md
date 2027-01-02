@@ -10,9 +10,9 @@ Open-source external OpenWrt / [ZWRT](https://github.com/fxfall/ZWRT) feed and f
 
 > [!WARNING]
 > **Hardware Revision Compatibility / 硬件批次兼容性说明 (Xilinx vs. Pango 紫光同创)**
-> - **Supported / 已支持**：ZX279132 boards (**G7615v1 / G100**) equipped with **Xilinx Artix-7 `XC7A100T-2FGG676`** (stock firmware uses `fpga_firmware.bin`).
+> - **Supported / 已支持**：All 6 ZWRT ZX279132 FPGA gateways (**ZTE G7615v1, G100, G7615A, G301, ZTE HX5-FM1Pro, CMDC HX5-FM1Pro**) equipped with **Xilinx Artix-7 `XC7A100T-2FGG676`** (stock firmware uses `fpga_firmware.bin`).
 > - **Not Yet Supported / 暂不支持**：Hardware revisions equipped with **Pango Micro (紫光同创) Logos-2 `PG2L100H` / `PG2L50H`** (stock firmware uses `fpga_firmware_zg.bin` or `fpga_firmware_zg_5.bin`). Bitstreams are **not** interchangeable between Xilinx 7-Series and Pango Logos-2.
-> - **Safety & Porting**：The loader verifies the Xilinx sync word (`0xAA995566`) and `XC7A100T` IDCODE (`0x03631093`) before streaming. All core AEAD & Mode A/B logic (`rtl/crypto/`, `rtl/mode_a/`, `rtl/mode_b/`, `rtl/ctrl/`) is standard vendor-neutral SystemVerilog — community ports to `PG2L100H` only need to adapt `rtl/phy/` (Pango HSST SerDes + PLL + pin constraints) in Pango Design Suite (PDS).
+> - **Safety & Porting**：The loader verifies the Xilinx sync word (`0xAA995566`) and `XC7A100T` IDCODE (`0x03631093`) before streaming, and `zte-fpga-crypto.init` verifies live `2500BASE-X` `0x88B6` control-plane liveness (Automatic Fail-Safe Standby: on Pango `PG2L100H` batches, `fpga0` is brought down and the FPGA is held safely in `standby` reset while BTTL SEC + NPU + CPU run undisturbed). All core AEAD & Mode A/B logic (`rtl/crypto/`, `rtl/mode_a/`, `rtl/mode_b/`, `rtl/ctrl/`) is standard vendor-neutral SystemVerilog — community ports to `PG2L100H` only need to adapt `rtl/phy/` (Pango HSST SerDes + PLL + pin constraints) in Pango Design Suite (PDS).
 
 ---
 

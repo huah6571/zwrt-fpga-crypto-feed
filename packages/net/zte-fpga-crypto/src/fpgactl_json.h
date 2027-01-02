@@ -196,10 +196,19 @@ static int run_status_json(const char *iface, const uint8_t dst_mac[6])
 				unsigned long long rx_wire = (unsigned long long)ainfo.total_bytes +
 					(unsigned long long)ainfo.rx_frames * 22ULL +
 					(unsigned long long)ainfo.total_jobs * 40ULL;
-				net_txb += tx_wire;
-				net_rxb += rx_wire;
-				net_txp += (unsigned long long)ainfo.tx_frames;
-				net_rxp += (unsigned long long)ainfo.rx_frames;
+				/*
+				 * nnp.ko >= v2.2.1 already accounts /dev/zte-fpga-crypto DMA
+				 * frames into fpga0 dev_sw_netstats; only add fastpath totals
+				 * on older kernels where netdev packet counters lag ainfo.
+				 */
+				if (net_txp < (unsigned long long)ainfo.tx_frames) {
+					net_txb += tx_wire;
+					net_txp += (unsigned long long)ainfo.tx_frames;
+				}
+				if (net_rxp < (unsigned long long)ainfo.rx_frames) {
+					net_rxb += rx_wire;
+					net_rxp += (unsigned long long)ainfo.rx_frames;
+				}
 			}
 			close(afd);
 		}

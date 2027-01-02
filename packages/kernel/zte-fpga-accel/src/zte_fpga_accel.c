@@ -243,7 +243,7 @@ static bool zte_fpga_fast_rx(void *ctx, const void *data, u16 len)
 							if (!j->decrypt)
 								memcpy(j->tag,
 								       rx + doff + j->data_len, 16U);
-						} else if (j->decrypt && j->data_len > 0U) {
+						} else if (j->decrypt && j->data_len > 0U && j->out_off != j->in_off) {
 							memset(arena + j->out_off, 0, j->data_len);
 						}
 						off += wlen;
@@ -257,7 +257,7 @@ static bool zte_fpga_fast_rx(void *ctx, const void *data, u16 len)
 						&accel->active_jobs[ws->first_job + k];
 					if (j->status == 0U)
 						j->status = 0xfeU;
-					if (j->decrypt && j->data_len > 0U && !ws->is_frag)
+					if (j->decrypt && j->data_len > 0U && !ws->is_frag && j->out_off != j->in_off)
 						memset(arena + j->out_off, 0, j->data_len);
 				}
 			}
@@ -809,7 +809,7 @@ static int nnp_fpga_submit_batch_core_locked(struct nnp_fpga_accel_state *accel,
 			if (likely(j->status == 0U)) {
 				if (j->data_len > 0U)
 					memcpy(arena + j->out_off, accel->cont_buf, j->data_len);
-			} else if (j->decrypt && j->data_len > 0U) {
+			} else if (j->decrypt && j->data_len > 0U && j->out_off != j->in_off) {
 				memset(arena + j->out_off, 0, j->data_len);
 			}
 		}
@@ -858,7 +858,7 @@ static void nnp_fpga_drain_async_locked(struct nnp_fpga_accel_state *accel)
 					memcpy((u8 *)accel->arena + j->out_off,
 					       accel->cont_buf + s->cont_base[k],
 					       j->data_len);
-			} else if (j->decrypt && j->data_len > 0U) {
+			} else if (j->decrypt && j->data_len > 0U && j->out_off != j->in_off) {
 				memset((u8 *)accel->arena + j->out_off, 0, j->data_len);
 			}
 		}

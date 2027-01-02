@@ -2,8 +2,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fpga-crypto
-PKG_VERSION:=2.1.0
-PKG_RELEASE:=3
+PKG_VERSION:=2.2.2
+PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files $(CURDIR)/../../../firmware
@@ -20,7 +20,7 @@ endef
 define Package/zte-fpga-crypto/description
   Open-source dual-mode hardware AEAD accelerator (AES-128-GCM, AES-256-GCM,
   ChaCha20-Poly1305) for ZX279132 boards with an Artix-7 XC7A100T FPGA
-  (G7615v1 / G100) connected over 2500BASE-X XMAC0 (fpga0): Mode A 4-VLAN
+  (G7615v1 / G100 / G7615A / G301 / ZTE & CMDC HX5-FM1Pro) over 2500BASE-X XMAC0 (fpga0): Mode A 4-VLAN
   NPU hardware tunnel offload and Mode B 125 MHz 16-slot OOO batched AEAD
   coprocessor. Opt-in package preserving upstream FTTR OLT defaults when
   uninstalled.
@@ -59,6 +59,20 @@ define Package/zte-fpga-crypto/install
 	$(INSTALL_BIN) ./files/zte-fpga-crypto.init $(1)/etc/init.d/zte-fpga-crypto
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/95-zte-fpga-crypto $(1)/etc/uci-defaults/95-zte-fpga-crypto
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_BIN) ./files/95-zte-fpga-modea.hotplug $(1)/etc/hotplug.d/iface/95-zte-fpga-modea
+endef
+
+define Package/zte-fpga-crypto/postinst
+#!/bin/sh
+ROOT="$${IPKG_INSTROOT}"
+for f in "$${ROOT}/etc/modules.d/30-nnp" "$${ROOT}/etc/modules-boot.d/30-nnp"; do
+	[ -f "$$f" ] || continue
+	if ! grep -q 'companion_fttr_enable=' "$$f" 2>/dev/null; then
+		sed -i 's/^nnp\([[:space:]].*\)\?$$/& companion_fttr_enable=0/' "$$f" 2>/dev/null || true
+	fi
+done
+exit 0
 endef
 
 define Package/zte-fpga-crypto/prerm

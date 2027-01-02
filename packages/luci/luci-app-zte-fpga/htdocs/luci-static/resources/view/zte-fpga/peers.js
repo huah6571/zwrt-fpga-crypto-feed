@@ -60,8 +60,10 @@ return view.extend({
 		o.value('aes128', 'AES-128-GCM (128-bit)');
 		o.default = 'chacha20';
 
-		o = s.taboption('basic', form.Value, 'src_ip', _('本机外层源 IPv4'));
+		o = s.taboption('basic', form.Value, 'src_ip', _('本机外层源 IPv4 (留空自动获取 WAN IP)'));
 		o.datatype = 'ip4addr';
+		o.optional = true;
+		o.placeholder = _('自动获取当前 WAN IPv4');
 		o.modalonly = true;
 
 		o = s.taboption('basic', form.Value, 'src_port', _('本机 UDP 端口'));
@@ -130,12 +132,12 @@ return view.extend({
 		o.default = '103';
 		o.modalonly = true;
 
-		o = s.taboption('vlan', form.Value, 'wan_mac', _('外层下一跳 MAC (留空自动探测)'));
+		o = s.taboption('vlan', form.Value, 'wan_mac', _('出向回环接收 MAC (留空自动使用 fpga0 MAC，勿填网关 MAC)'));
 		o.datatype = 'macaddr';
 		o.optional = true;
 		o.modalonly = true;
 
-		o = s.taboption('vlan', form.Value, 'lan_mac', _('内层回程目标 MAC (留空自动使用 br-lan)'));
+		o = s.taboption('vlan', form.Value, 'lan_mac', _('入向回环接收 MAC (留空自动使用 fpga0 MAC，勿填终端 MAC)'));
 		o.datatype = 'macaddr';
 		o.optional = true;
 		o.modalonly = true;
