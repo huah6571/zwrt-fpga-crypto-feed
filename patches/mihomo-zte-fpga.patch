@@ -1,61 +1,5 @@
-From 9fe7b361a17dd85f80a8807227dd580d918827e5 Mon Sep 17 00:00:00 2001
-From: huah6571 <24620648+huah6571@users.noreply.github.com>
-Date: Thu, 31 Dec 2026 20:39:40 +0800
-Subject: [PATCH] zxsec: add ZX279132 Artix-7 FPGA 125MHz Mode B zero-copy
- async AEAD offload
-
-Add full hardware AEAD offload support (AES-128-GCM, AES-256-GCM, and
-ChaCha20-Poly1305) for the onboard Xilinx Artix-7 XC7A100T FPGA on ZTE
-ZX279132 (G7615 V1) via /dev/zte-fpga-crypto 1 MiB zero-copy mmap Arena:
-
-- Zero-copy sing ReadWaiter fastpath, 16-slot TX / 30-frame RX sliding-window
-  async pipeline, small-packet micro-batch coalescer, and race-free teardown.
-- Dual-engine AUTO striping across BTTL SEC + Artix-7 FPGA (>1,000 Mbps pure
-  FPGA and 1,200-2,030 Mbps dual-engine throughput on G7615 V1).
-
-Signed-off-by: huah6571 <24620648+huah6571@users.noreply.github.com>
----
- hub/zxsec_aead.go                             |  172 ++-
- hub/zxsec_fpga_test.go                        |  426 ++++++
- hub/zxsec_ss_fastpath.go                      |   79 +-
- hub/zxsec_state.go                            |   32 +-
- hub/zxsec_tls_direct.go                       |  138 +-
- hub/zxsec_vmess.go                            |   10 +-
- .../go-zx279133-sec/fpga_arena_batch.go       |  746 ++++++++++
- .../go-zx279133-sec/fpga_arena_linux.go       |  411 ++++++
- .../go-zx279133-sec/fpga_arena_other.go       |   37 +
- third_party/go-zx279133-sec/fpga_chacha_sw.go |  256 ++++
- third_party/go-zx279133-sec/fpga_engine.go    | 1195 +++++++++++++++++
- third_party/go-zx279133-sec/fpga_ss_async.go  |  719 ++++++++++
- third_party/go-zx279133-sec/fpga_test.go      |  579 ++++++++
- .../go-zx279133-sec/fpga_transport_linux.go   |  274 ++++
- .../go-zx279133-sec/fpga_transport_other.go   |    8 +
- third_party/go-zx279133-sec/fpga_wire.go      |  309 +++++
- third_party/go-zx279133-sec/hooks.go          |    9 +
- third_party/go-zx279133-sec/ss_arena.go       |  160 +++
- third_party/go-zx279133-sec/ss_arena_linux.go |  215 +++
- third_party/go-zx279133-sec/ss_arena_other.go |   13 +
- third_party/go-zx279133-sec/stats.go          |    1 +
- transport/openvpn/data.go                     |    3 +-
- transport/shadowsocks/shadowaead/cipher.go    |    2 +-
- transport/sudoku/crypto/record_conn.go        |    4 +-
- transport/vless/encryption/common.go          |    2 +-
- transport/vmess/conn.go                       |   17 +-
- 26 files changed, 5754 insertions(+), 63 deletions(-)
- create mode 100644 hub/zxsec_fpga_test.go
- create mode 100644 third_party/go-zx279133-sec/fpga_arena_batch.go
- create mode 100644 third_party/go-zx279133-sec/fpga_arena_linux.go
- create mode 100644 third_party/go-zx279133-sec/fpga_arena_other.go
- create mode 100644 third_party/go-zx279133-sec/fpga_chacha_sw.go
- create mode 100644 third_party/go-zx279133-sec/fpga_engine.go
- create mode 100644 third_party/go-zx279133-sec/fpga_ss_async.go
- create mode 100644 third_party/go-zx279133-sec/fpga_test.go
- create mode 100644 third_party/go-zx279133-sec/fpga_transport_linux.go
- create mode 100644 third_party/go-zx279133-sec/fpga_transport_other.go
- create mode 100644 third_party/go-zx279133-sec/fpga_wire.go
-
 diff --git a/hub/zxsec_aead.go b/hub/zxsec_aead.go
-index fe79251..3f35c58 100644
+index fe79251..6281fca 100644
 --- a/hub/zxsec_aead.go
 +++ b/hub/zxsec_aead.go
 @@ -24,6 +24,8 @@ import (
@@ -144,7 +88,7 @@ index fe79251..3f35c58 100644
  
  	snap := zxsecFullTelemetry{
  		Enabled:              enabled,
-@@ -262,6 +274,7 @@ func buildZXSecFullTelemetry() any {
+@@ -262,12 +274,23 @@ func buildZXSecFullTelemetry() any {
  		Dataplane:            zx279133sec.SnapshotTelemetry(),
  		Memory:               currentZXSecMemoryStats(),
  		DirectOffload:        currentZXSecDirectOffloadStats(),
@@ -152,7 +96,23 @@ index fe79251..3f35c58 100644
  	}
  	if backend != nil {
  		info := backend.Info()
-@@ -343,27 +356,89 @@ func isZXSecBusyErr(err error) bool {
+ 		queueMode := fmt.Sprintf("PD%d (dedicated)", info.QueueID)
+ 		if info.QueueID == 0 {
+ 			queueMode = "PD0 (1Q-Mux)"
++		} else if qids := zx279133sec.DefaultPoolQueueIDs(); len(qids) > 1 {
++			var qb strings.Builder
++			for idx, qid := range qids {
++				if idx > 0 {
++					qb.WriteByte('+')
++				}
++				qb.WriteString(fmt.Sprintf("PD%d", qid))
++			}
++			qb.WriteString(" (dedicated)")
++			queueMode = qb.String()
+ 		}
+ 		var slots uint32
+ 		if info.SlotSize > 0 {
+@@ -343,24 +366,87 @@ func isZXSecBusyErr(err error) bool {
  
  // allocTrackedZXSecAESGCM attempts to allocate a hardware-backed AES-GCM session.
  // On unavailability or ENOSPC it falls back to stdlib AES-GCM without failing.
@@ -236,19 +196,17 @@ index fe79251..3f35c58 100644
 +		if hwErr == nil && gotHW && rawAEAD != nil {
 +			return wrapTrackedHWAEAD(rawAEAD, alg, false), true, nil
 +		}
- 		if isZXSecBusyErr(hwErr) {
- 			zxsecENOSPCFallbacks.Add(1)
- 		}
-+		// Overflow onto Artix-7 FPGA when BTTL SEC is full or unavailable.
++		// Overflow onto Artix-7 FPGA when BTTL SEC is full or unavailable;
++		// count ENOSPC fallback only if neither HW engine can host the session.
 +		if canFPGA {
 +			if fpgaRaw, gotFPGA, fErr := zx279133sec.NewFPGAAESGCM(key, nil); fErr == nil && gotFPGA && fpgaRaw != nil {
 +				return wrapTrackedHWAEAD(fpgaRaw, alg, false), true, nil
 +			}
 +		}
- 		if rawAEAD != nil {
- 			return rawAEAD, false, nil
+ 		if isZXSecBusyErr(hwErr) {
+ 			zxsecENOSPCFallbacks.Add(1)
  		}
-@@ -371,15 +446,13 @@ func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error
+@@ -371,15 +457,13 @@ func allocTrackedZXSecAESGCM(key []byte) (aead cipher.AEAD, isHW bool, err error
  		return sw, false, swErr
  	}
  
@@ -270,7 +228,7 @@ index fe79251..3f35c58 100644
  }
  
  // newTrackedZXSecAESGCM implements zx279133sec.NewAESGCMHook for Shadowsocks / VMess / AEAD callers.
-@@ -579,6 +652,13 @@ func (t *trackedZXSecAEAD) Close() error {
+@@ -579,6 +663,13 @@ func (t *trackedZXSecAEAD) Close() error {
  	return nil
  }
  
@@ -284,7 +242,7 @@ index fe79251..3f35c58 100644
  func (t *trackedZXSecAEAD) SealArenaBatch(items []zx279133sec.AEADBatchItem) error {
  	if t == nil || t.AEAD == nil {
  		return zx279133sec.ErrInvalidArg
-@@ -682,6 +762,30 @@ func (tr *zxsecConnAEADTracker) newAEAD(key []byte) (cipher.AEAD, error) {
+@@ -682,6 +773,30 @@ func (tr *zxsecConnAEADTracker) newAEAD(key []byte) (cipher.AEAD, error) {
  	return aead, nil
  }
  
@@ -315,7 +273,7 @@ index fe79251..3f35c58 100644
  func (tr *zxsecConnAEADTracker) closeAll() {
  	if tr == nil {
  		return
-@@ -779,28 +883,37 @@ type zxsecSSMethod struct {
+@@ -779,28 +894,37 @@ type zxsecSSMethod struct {
  	base            shadowsocks.Method
  	elemType        reflect.Type
  	ctorFieldOffset uintptr
@@ -361,7 +319,7 @@ index fe79251..3f35c58 100644
  		return fallback
  	}
  	baseMethod, ok := fallback.(shadowsocks.Method)
-@@ -822,6 +935,7 @@ func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback
+@@ -822,6 +946,7 @@ func wrapZXSecSSMethod(cipherName string, _ string, _ func() time.Time, fallback
  		base:            baseMethod,
  		elemType:        elemType,
  		ctorFieldOffset: ctorField.Offset,
@@ -369,7 +327,7 @@ index fe79251..3f35c58 100644
  	}
  }
  
-@@ -830,7 +944,11 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
+@@ -830,7 +955,11 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
  	clonedPtr := reflect.New(m.elemType)
  	clonedPtr.Elem().Set(origVal)
  	ctorPtr := (*ssAEADConstructorFunc)(unsafe.Add(clonedPtr.UnsafePointer(), m.ctorFieldOffset))
@@ -382,7 +340,7 @@ index fe79251..3f35c58 100644
  	if out, ok := clonedPtr.Interface().(shadowsocks.Method); ok {
  		return out
  	}
-@@ -838,7 +956,7 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
+@@ -838,7 +967,7 @@ func (m *zxsecSSMethod) cloneWithTracker(tr *zxsecConnAEADTracker) shadowsocks.M
  }
  
  func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Conn, error) {
@@ -391,7 +349,7 @@ index fe79251..3f35c58 100644
  		return m.base.DialConn(conn, destination)
  	}
  	tr := &zxsecConnAEADTracker{}
-@@ -852,7 +970,7 @@ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Co
+@@ -852,7 +981,7 @@ func (m *zxsecSSMethod) DialConn(conn net.Conn, destination M.Socksaddr) (net.Co
  }
  
  func (m *zxsecSSMethod) DialEarlyConn(conn net.Conn, destination M.Socksaddr) net.Conn {
@@ -6487,6 +6445,3 @@ index c86df4c..dc4d7fe 100644
  	}
  
  	c := &Conn{
--- 
-2.43.0
-

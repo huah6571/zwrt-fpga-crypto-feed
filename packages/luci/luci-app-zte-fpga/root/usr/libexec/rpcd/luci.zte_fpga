@@ -49,16 +49,21 @@ case "$1" in
 				hw_json="$("$FPGACTL" --iface "$CFG_IF" --dst-mac "$CFG_MAC" status-json 2>/dev/null || echo '{}')"
 				kat_json="null"
 				[ -s "$RUN_DIR/last_kat.json" ] && kat_json="$(cat "$RUN_DIR/last_kat.json" 2>/dev/null || echo 'null')"
-				ft_loaded="false"
-				nft list table inet fpga_modea >/dev/null 2>&1 && ft_loaded="true"
+				modea_nft="false"
+				nft list table inet fpga_modea >/dev/null 2>&1 && modea_nft="true"
+				ft_loaded="$modea_nft"
+				if grep -q 'enabled=1' /sys/kernel/debug/nnp/ft_stats 2>/dev/null || \
+				   [ "$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)" = "1" ]; then
+					ft_loaded="true"
+				fi
 				prism_up="false"
 				pgrep -f "/var/run/prism/config" >/dev/null 2>&1 && prism_up="true"
 				svc_en="false"
 				[ "$CFG_EN" = "1" ] && svc_en="true"
 				fttr_on="false"
 				[ "$FTTR_EN" = "1" ] && fttr_on="true"
-				printf '{"ok":true,"enabled":%s,"fttr_enabled":%s,"npu_flowtable_active":%s,"prism_running":%s,"hw":%s,"last_kat":%s}\n' \
-					"$svc_en" "$fttr_on" "$ft_loaded" "$prism_up" "$hw_json" "$kat_json"
+				printf '{"ok":true,"enabled":%s,"fttr_enabled":%s,"npu_flowtable_active":%s,"modea_nft_active":%s,"prism_running":%s,"hw":%s,"last_kat":%s}\n' \
+					"$svc_en" "$fttr_on" "$ft_loaded" "$modea_nft" "$prism_up" "$hw_json" "$kat_json"
 				;;
 			kat)
 				out="$("$FPGACTL" --iface "$CFG_IF" --dst-mac "$CFG_MAC" kat-json 2>/dev/null || echo '{"ok":false,"error":"kat failed"}')"

@@ -122,7 +122,8 @@ return view.extend({
 					E('td', { 'class': 'td left' }, [ E('strong', {}, [ _('Mode A NPU 硬件隧道 (0x8100)') ]) ]),
 					E('td', { 'class': 'td left' }, [
 						hw.mode_a_en ? api.badge('success', 'Mode A 已激活') : api.badge('neutral', 'Mode A 已关闭'),
-						cur.npu_flowtable_active ? api.badge('notice', 'NPU Flowtable 已挂载') : api.badge('neutral', 'NPU Flowtable 待命'),
+						cur.npu_flowtable_active ? api.badge('success', 'NPU 硬件流表已激活') : api.badge('neutral', 'NPU 硬件流表未开启'),
+						cur.modea_nft_active ? api.badge('notice', 'Mode A 分流表已挂载') : api.badge('neutral', 'Mode A 无活动 Peer'),
 						api.badge('neutral', 'QoS: ' + (hw.qos === 'modea' ? 'Mode A 严格优先' : '公平轮询 RR')),
 						E('span', {}, [
 							'Peer 掩码: 0x' + Number(hw.ma_peer_mask || 0).toString(16) +

@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fpga-crypto
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=MIT
 
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files $(CURDIR)/../../../firmware

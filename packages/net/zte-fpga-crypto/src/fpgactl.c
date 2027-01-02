@@ -327,7 +327,7 @@ int main(int argc, char **argv)
 		ret = ctrl_xfer(fd, &sll, src_mac, dst_mac, CTRL_OP_WRITE, addr, wval, &rval);
 		if (ret == 0)
 			printf("0x%04x <= 0x%08x (readback 0x%08x)\n", addr, wval, rval);
-	} else if (strcmp(argv[i], "stats") == 0) {
+	} else if (strcmp(argv[i], "stats") == 0 || strcmp(argv[i], "status") == 0) {
 		static const struct { uint16_t addr; const char *name; } regs[] = {
 			{ 0x0000, "MAGIC_VER"   },
 			{ 0x0004, "CTRL"        },
