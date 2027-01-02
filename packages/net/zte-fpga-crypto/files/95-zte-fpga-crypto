@@ -41,4 +41,8 @@ if [ -r /etc/config/luci ]; then
 	done
 	[ "$lchanged" = "1" ] && uci -q commit luci || true
 fi
+for rf in /etc/apk/repositories /etc/apk/repositories.d/*; do
+	[ -f "$rf" ] || continue
+	sed -i '/\/zte_fpga\/packages\.adb/d' "$rf" 2>/dev/null || true
+done
 exit 0

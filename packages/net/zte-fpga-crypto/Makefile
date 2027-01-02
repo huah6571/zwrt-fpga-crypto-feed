@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-fpga-crypto
-PKG_VERSION:=2.2.2
+PKG_VERSION:=2.3.2
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 
@@ -66,6 +66,10 @@ endef
 define Package/zte-fpga-crypto/postinst
 #!/bin/sh
 ROOT="$${IPKG_INSTROOT}"
+for rf in "$${ROOT}/etc/apk/repositories" "$${ROOT}"/etc/apk/repositories.d/*; do
+	[ -f "$$rf" ] || continue
+	sed -i '/\/zte_fpga\/packages\.adb/d' "$$rf" 2>/dev/null || true
+done
 for f in "$${ROOT}/etc/modules.d/30-nnp" "$${ROOT}/etc/modules-boot.d/30-nnp"; do
 	[ -f "$$f" ] || continue
 	if ! grep -q 'companion_fttr_enable=' "$$f" 2>/dev/null; then

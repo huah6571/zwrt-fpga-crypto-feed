@@ -88,5 +88,7 @@ struct zte_fpga_async_req {
 #define ZTE_FPGA_IOC_SUBMIT_BATCH	_IOWR(ZTE_FPGA_IOC_MAGIC, 0x04, struct zte_fpga_batch_req)
 #define ZTE_FPGA_IOC_SUBMIT_ASYNC	_IOWR(ZTE_FPGA_IOC_MAGIC, 0x05, struct zte_fpga_async_req)
 #define ZTE_FPGA_IOC_REAP		_IOWR(ZTE_FPGA_IOC_MAGIC, 0x06, struct zte_fpga_async_req)
+#define ZTE_FPGA_IOC_SUSPEND		_IO(ZTE_FPGA_IOC_MAGIC, 0x07)
+#define ZTE_FPGA_IOC_RESUME		_IO(ZTE_FPGA_IOC_MAGIC, 0x08)
 
 #endif /* __ZTE_FPGA_ACCEL_H__ */

@@ -52,6 +52,19 @@ struct zte_fpga_batch_req_u {
 
 #define ZTE_FPGA_IOC_GET_INFO_U     _IOR('Z', 0x01, struct zte_fpga_info_u)
 #define ZTE_FPGA_IOC_KEY_OP_U       _IOW('Z', 0x03, struct zte_fpga_key_req_u)
+#define ZTE_FPGA_IOC_SUSPEND_U      _IO('Z', 0x07)
+#define ZTE_FPGA_IOC_RESUME_U       _IO('Z', 0x08)
+
+static inline int run_arena_suspend_resume(int resume)
+{
+	int dfd = open("/dev/zte-fpga-crypto", O_RDWR);
+	int rc;
+	if (dfd < 0)
+		return 0;
+	rc = ioctl(dfd, resume ? ZTE_FPGA_IOC_RESUME_U : ZTE_FPGA_IOC_SUSPEND_U);
+	close(dfd);
+	return rc < 0 ? 1 : 0;
+}
 struct zte_fpga_async_req_u {
 	uint64_t jobs_ptr;
 	uint32_t num_jobs;

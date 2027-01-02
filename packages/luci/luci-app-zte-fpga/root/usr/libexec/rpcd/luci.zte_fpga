@@ -58,12 +58,14 @@ case "$1" in
 				fi
 				prism_up="false"
 				pgrep -f "/var/run/prism/config" >/dev/null 2>&1 && prism_up="true"
+				oc_up="false"
+				pidof clash >/dev/null 2>&1 && oc_up="true"
 				svc_en="false"
 				[ "$CFG_EN" = "1" ] && svc_en="true"
 				fttr_on="false"
 				[ "$FTTR_EN" = "1" ] && fttr_on="true"
-				printf '{"ok":true,"enabled":%s,"fttr_enabled":%s,"npu_flowtable_active":%s,"modea_nft_active":%s,"prism_running":%s,"hw":%s,"last_kat":%s}\n' \
-					"$svc_en" "$fttr_on" "$ft_loaded" "$modea_nft" "$prism_up" "$hw_json" "$kat_json"
+				printf '{"ok":true,"enabled":%s,"fttr_enabled":%s,"npu_flowtable_active":%s,"modea_nft_active":%s,"prism_running":%s,"openclash_running":%s,"hw":%s,"last_kat":%s}\n' \
+					"$svc_en" "$fttr_on" "$ft_loaded" "$modea_nft" "$prism_up" "$oc_up" "$hw_json" "$kat_json"
 				;;
 			kat)
 				out="$("$FPGACTL" --iface "$CFG_IF" --dst-mac "$CFG_MAC" kat-json 2>/dev/null || echo '{"ok":false,"error":"kat failed"}')"

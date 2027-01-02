@@ -35,7 +35,10 @@
 #define FPGA_CTRL_OP_WRITE	0x02U
 
 #define FPGA_REG_MAGIC_VER	0x0000U
+#define FPGA_REG_SCRATCH	0x0020U
 #define FPGA_REG_CRYPTO_CAP	0x0030U
+#define FPGA_SCRATCH_MAGIC	0x5a54e90cU
+#define FPGA_MODEB_KEY_SLOTS	500U
 #define FPGA_REG_KEY_BASE	0x0100U
 #define FPGA_REG_KEY_META	0x0120U
 
@@ -52,6 +55,12 @@
 
 static const u8 fpga_dst_mac[ETH_ALEN] = { 0x02, 0xa7, 0xe5, 0x00, 0x00, 0x01 };
 static const u8 fpga_krn_mac[ETH_ALEN] = { 0x02, 0xa7, 0xe5, 0x7f, 0x00, 0x01 };
+
+struct nnp_fpga_shadow_key {
+	bool valid;
+	u8   alg;
+	u8   key[32];
+};
 
 struct nnp_fpga_win_slot {
 	u16  batch_id;
@@ -97,7 +106,10 @@ struct nnp_fpga_accel_state {
 	wait_queue_head_t reap_wq;
 	struct completion ctrl_done;
 
+	bool suspended;
 	bool probed;
+	bool keys_synced;
+	struct nnp_fpga_shadow_key shadow_keys[FPGA_MODEB_KEY_SLOTS];
 	u32  magic_ver;
 	u32  crypto_cap;
 	u32  ring_window;
@@ -216,6 +228,7 @@ static bool zte_fpga_fast_rx(void *ctx, const void *data, u16 len)
 								       rx + doff + ws->frag_len, 16U);
 						} else if (j->status == 0U) {
 							j->status = st ? st : 1U;
+							WRITE_ONCE(accel->keys_synced, false);
 						}
 					} else if (j->status == 0U) {
 						j->status = 0xfeU;
@@ -243,8 +256,10 @@ static bool zte_fpga_fast_rx(void *ctx, const void *data, u16 len)
 							if (!j->decrypt)
 								memcpy(j->tag,
 								       rx + doff + j->data_len, 16U);
-						} else if (j->decrypt && j->data_len > 0U && j->out_off != j->in_off) {
-							memset(arena + j->out_off, 0, j->data_len);
+						} else {
+							WRITE_ONCE(accel->keys_synced, false);
+							if (j->decrypt && j->data_len > 0U && j->out_off != j->in_off)
+								memset(arena + j->out_off, 0, j->data_len);
 						}
 						off += wlen;
 					}
@@ -354,13 +369,78 @@ static int nnp_fpga_ctrl_op_locked(struct nnp_fpga_accel_state *accel,
 	return -ETIMEDOUT;
 }
 
+static int nnp_fpga_program_key_hw_locked(struct nnp_fpga_accel_state *accel,
+					  u16 slot, u8 alg, bool valid,
+					  const u8 key[32])
+{
+	u32 meta;
+	int i, err;
+
+	if (valid) {
+		for (i = 0; i < 8; ++i) {
+			u32 w = get_unaligned_be32(&key[i * 4]);
+
+			err = nnp_fpga_ctrl_op_locked(
+				accel, FPGA_CTRL_OP_WRITE,
+				(u16)(FPGA_REG_KEY_BASE + i * 4), w, NULL);
+			if (err)
+				return err;
+		}
+	}
+	meta = 0x80000000U | (((u32)alg & 0x7U) << 9) |
+	       ((u32)slot & 0x1ffU) | (valid ? BIT(12) : 0U);
+	return nnp_fpga_ctrl_op_locked(accel, FPGA_CTRL_OP_WRITE,
+				       FPGA_REG_KEY_META, meta, NULL);
+}
+
+static int nnp_fpga_sync_keys_locked(struct nnp_fpga_accel_state *accel)
+{
+	u32 scratch = 0U;
+	u16 s;
+	int err;
+
+	err = nnp_fpga_ctrl_op_locked(accel, FPGA_CTRL_OP_READ,
+				      FPGA_REG_SCRATCH, 0U, &scratch);
+	if (err)
+		return err;
+	if (scratch != FPGA_SCRATCH_MAGIC) {
+		for (s = 0U; s < FPGA_MODEB_KEY_SLOTS; ++s) {
+			if (!accel->shadow_keys[s].valid)
+				continue;
+			err = nnp_fpga_program_key_hw_locked(
+				accel, s, accel->shadow_keys[s].alg, true,
+				accel->shadow_keys[s].key);
+			if (err)
+				return err;
+		}
+		err = nnp_fpga_ctrl_op_locked(accel, FPGA_CTRL_OP_WRITE,
+					      FPGA_REG_SCRATCH,
+					      FPGA_SCRATCH_MAGIC, NULL);
+		if (err)
+			return err;
+	}
+	WRITE_ONCE(accel->keys_synced, true);
+	return 0;
+}
+
 static int nnp_fpga_ensure_probed_locked(struct nnp_fpga_accel_state *accel)
 {
 	u32 ver = 0U, cap = 0U;
 	int err;
 
-	if (likely(accel->probed))
+	if (unlikely(accel->suspended))
+		return -ENETDOWN;
+	if (unlikely(!accel->host.is_ready(accel->host.priv) ||
+		     !accel->host.is_link_up(accel->host.priv))) {
+		accel->probed = false;
+		WRITE_ONCE(accel->keys_synced, false);
+		return -ENETDOWN;
+	}
+	if (likely(accel->probed)) {
+		if (unlikely(!READ_ONCE(accel->keys_synced)))
+			return nnp_fpga_sync_keys_locked(accel);
 		return 0;
+	}
 
 	err = nnp_fpga_ctrl_op_locked(accel, FPGA_CTRL_OP_READ,
 				      FPGA_REG_MAGIC_VER, 0U, &ver);
@@ -384,7 +464,7 @@ static int nnp_fpga_ensure_probed_locked(struct nnp_fpga_accel_state *accel)
 		accel->ring_window = 4U;
 	accel->max_record_bytes = (cap & ZTE_FPGA_CAP_MB_CONT64K) ? 65535U : 1840U;
 	accel->probed = true;
-	return 0;
+	return nnp_fpga_sync_keys_locked(accel);
 }
 
 static void nnp_fpga_init_batch_hdr(u8 *dst, u16 batch_id, u8 job_cnt, u8 ooo_tag)
@@ -491,6 +571,23 @@ static int nnp_fpga_wait_win_locked(struct nnp_fpga_accel_state *accel,
 	}
 
 	spin_lock_bh(&accel->rx_lock);
+	if (accel->active_jobs != NULL && accel->win_pending_mask != 0ULL) {
+		u8 w, k;
+
+		for (w = 0U; w < accel->win_count; ++w) {
+			struct nnp_fpga_win_slot *ws;
+
+			if (!(accel->win_pending_mask & BIT_ULL(w)))
+				continue;
+			ws = &accel->win[w];
+			for (k = 0U; k < ws->job_cnt; ++k) {
+				struct zte_fpga_job_desc *j =
+					&accel->active_jobs[ws->first_job + k];
+				if (j->status == 0U)
+					j->status = 0xffU;
+			}
+		}
+	}
 	accel->win_armed = false;
 	accel->win_pending_mask = 0ULL;
 	accel->active_jobs = NULL;
@@ -498,6 +595,7 @@ static int nnp_fpga_wait_win_locked(struct nnp_fpga_accel_state *accel,
 	accel->host.drain_tx(accel->host.priv);
 	atomic64_inc(&accel->timeouts);
 	accel->probed = false;
+	WRITE_ONCE(accel->keys_synced, false);
 	return -ETIMEDOUT;
 }
 
@@ -1050,8 +1148,7 @@ static long zte_fpga_ioctl_key_op(struct nnp_fpga_accel_state *accel,
 				  void __user *argp)
 {
 	struct zte_fpga_key_req req;
-	u32 meta;
-	int i, err;
+	int err = 0;
 
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
@@ -1060,27 +1157,52 @@ static long zte_fpga_ioctl_key_op(struct nnp_fpga_accel_state *accel,
 
 	mutex_lock(&accel->hw_lock);
 	nnp_fpga_drain_async_locked(accel);
+	if (req.slot < FPGA_MODEB_KEY_SLOTS) {
+		struct nnp_fpga_shadow_key *sk = &accel->shadow_keys[req.slot];
+
+		sk->valid = (req.valid != 0U);
+		sk->alg = req.alg;
+		if (req.valid)
+			memcpy(sk->key, req.key, 32U);
+		else
+			memzero_explicit(sk->key, sizeof(sk->key));
+	}
+	if (accel->suspended) {
+		WRITE_ONCE(accel->keys_synced, false);
+		goto out_unlock;
+	}
 	err = nnp_fpga_ensure_probed_locked(accel);
 	if (err)
 		goto out_unlock;
-	if (req.valid) {
-		for (i = 0; i < 8; ++i) {
-			u32 w = get_unaligned_be32(&req.key[i * 4]);
-
-			err = nnp_fpga_ctrl_op_locked(
-				accel, FPGA_CTRL_OP_WRITE,
-				(u16)(FPGA_REG_KEY_BASE + i * 4), w, NULL);
-			if (err)
-				goto out_unlock;
-		}
-	}
-	meta = 0x80000000U | (((u32)req.alg & 0x7U) << 9) |
-	       ((u32)req.slot & 0x1ffU) | (req.valid ? BIT(12) : 0U);
-	err = nnp_fpga_ctrl_op_locked(accel, FPGA_CTRL_OP_WRITE,
-				      FPGA_REG_KEY_META, meta, NULL);
+	err = nnp_fpga_program_key_hw_locked(accel, req.slot, req.alg,
+					     req.valid != 0U, req.key);
 out_unlock:
 	mutex_unlock(&accel->hw_lock);
 	memzero_explicit(&req, sizeof(req));
+	return err;
+}
+
+static long zte_fpga_ioctl_suspend(struct nnp_fpga_accel_state *accel)
+{
+	mutex_lock(&accel->hw_lock);
+	nnp_fpga_drain_async_locked(accel);
+	accel->suspended = true;
+	accel->probed = false;
+	WRITE_ONCE(accel->keys_synced, false);
+	mutex_unlock(&accel->hw_lock);
+	return 0;
+}
+
+static long zte_fpga_ioctl_resume(struct nnp_fpga_accel_state *accel)
+{
+	int err;
+
+	mutex_lock(&accel->hw_lock);
+	accel->suspended = false;
+	accel->probed = false;
+	WRITE_ONCE(accel->keys_synced, false);
+	err = nnp_fpga_ensure_probed_locked(accel);
+	mutex_unlock(&accel->hw_lock);
 	return err;
 }
 
@@ -1299,6 +1421,10 @@ static long zte_fpga_unlocked_ioctl(struct file *filp, unsigned int cmd,
 		return zte_fpga_ioctl_submit_async(accel, filp, argp);
 	case ZTE_FPGA_IOC_REAP:
 		return zte_fpga_ioctl_reap(accel, filp, argp);
+	case ZTE_FPGA_IOC_SUSPEND:
+		return zte_fpga_ioctl_suspend(accel);
+	case ZTE_FPGA_IOC_RESUME:
+		return zte_fpga_ioctl_resume(accel);
 	default:
 		return -ENOTTY;
 	}
@@ -1396,6 +1522,7 @@ err_dma:
 			kfree(accel->tx_buf[i]);
 		}
 	}
+	memzero_explicit(accel->shadow_keys, sizeof(accel->shadow_keys));
 	vfree(accel->cont_buf);
 	vfree(accel->arena);
 	kvfree(accel);
@@ -1428,6 +1555,7 @@ static void __exit zte_fpga_accel_mod_exit(void)
 			kfree(accel->tx_buf[i]);
 		}
 	}
+	memzero_explicit(accel->shadow_keys, sizeof(accel->shadow_keys));
 	vfree(accel->cont_buf);
 	vfree(accel->arena);
 	kvfree(accel);

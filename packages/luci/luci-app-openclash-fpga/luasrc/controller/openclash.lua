@@ -73,7 +73,6 @@ function index()
 	entry({"admin", "services", "openclash", "config-overwrite"},cbi("openclash/config-overwrite"),_("Overwrite Settings"), 40).leaf = true
 	entry({"admin", "services", "openclash", "config-subscribe"},cbi("openclash/config-subscribe"),_("Config Subscribe"), 60).leaf = true
 	entry({"admin", "services", "openclash", "servers"},cbi("openclash/servers"),nil).leaf = true
-	entry({"admin", "services", "openclash", "other-rules-edit"},cbi("openclash/other-rules-edit"), nil).leaf = true
 	entry({"admin", "services", "openclash", "custom-dns-edit"},cbi("openclash/custom-dns-edit"), nil).leaf = true
 	entry({"admin", "services", "openclash", "other-file-edit"},cbi("openclash/other-file-edit"), nil).leaf = true
 	entry({"admin", "services", "openclash", "proxy-providers-file-manage"},form("openclash/proxy-providers-file-manage"), nil).leaf = true
@@ -1136,6 +1135,7 @@ end
 function action_switch_run_mode()
 	local mode, operation_mode
 	mode = HTTP.formvalue("run_mode")
+	if not mode then HTTP.status(400, "Missing parameters") return end
 	operation_mode = fs.uci_get_config("config", "operation_mode")
 	if operation_mode == "redir-host" then
 		uci:set("openclash", "config", "en_mode", "redir-host"..mode)
@@ -1563,6 +1563,7 @@ end
 function action_switch_dashboard()
 	local switch_name = HTTP.formvalue("name")
 	local switch_type = HTTP.formvalue("type")
+	if not switch_name or not switch_type then HTTP.status(400, "Missing parameters") return end
 	local state = SYS.call(string.format('/usr/share/openclash/openclash_download_dashboard.sh "%s" "%s" >/dev/null 2>&1', switch_name, switch_type))
 	if switch_name == "Dashboard" and tonumber(state) == 0 then
 		if switch_type == "Official" then
@@ -1589,6 +1590,7 @@ end
 
 function action_delete_dashboard()
 	local delete_name = HTTP.formvalue("name")
+	if not delete_name or delete_name == "" then HTTP.status(400, "Missing parameters") return end
 	local delete_path = string.format("/usr/share/openclash/ui/%s", string.lower(delete_name))
 
 	local panels = {
@@ -2511,7 +2513,9 @@ end
 
 function create_file()
 	local file_name = HTTP.formvalue("filename")
-	local file_path = HTTP.formvalue("filepath")..file_name
+	local base_path = HTTP.formvalue("filepath")
+	if not file_name or not base_path or file_name == "" then HTTP.status(400, "Missing parameters") return end
+	local file_path = base_path..file_name
 	fs.writefile(file_path, "")
 	if not fs.isfile(file_path) then
 		HTTP.status(500, "Create File Failed")
@@ -2523,6 +2527,7 @@ function rename_file()
 	local new_file_name = HTTP.formvalue("new_file_name")
 	local file_path = HTTP.formvalue("file_path")
 	local old_file_name = HTTP.formvalue("file_name")
+	if not new_file_name or not file_path or not old_file_name then HTTP.status(400, "Missing parameters") return end
 	local old_file_path = file_path .. old_file_name
 	local new_file_path = file_path .. new_file_name
 	local old_run_file_path = "/etc/openclash/" .. old_file_name

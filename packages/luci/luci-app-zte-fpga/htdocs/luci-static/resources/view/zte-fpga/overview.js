@@ -110,7 +110,7 @@ return view.extend({
 					E('td', { 'class': 'td left' }, [ E('strong', {}, [ _('Mode B 代理批处理 (0x88B5)') ]) ]),
 					E('td', { 'class': 'td left' }, [
 						hw.mode_b_en ? api.badge('success', 'Mode B 已激活') : api.badge('neutral', 'Mode B 已关闭'),
-						cur.prism_running ? api.badge('notice', 'Prism 代理运行中') : api.badge('neutral', 'Prism 未运行'),
+						cur.openclash_running ? api.badge('notice', 'OpenClash 运行中') : (cur.prism_running ? api.badge('notice', 'Prism 代理运行中') : api.badge('neutral', '代理内核未运行')),
 						E('span', {}, [
 							'批处理 RX/TX 帧: ' + api.fmtNum(hw.mb_rx_frames) + ' / ' + api.fmtNum(hw.mb_tx_frames) +
 							' ｜ 已完成 AEAD 子任务: ' + api.fmtNum(hw.mb_ops_done) +
@@ -170,7 +170,7 @@ return view.extend({
 		o.default = '1';
 
 		o = s.option(form.Flag, 'mode_b', _('启用 Mode B (0x88B5 代理微批处理协处理器)'),
-			_('供 Prism (Mihomo / sing-box) 卸载 ChaCha20-Poly1305 与 AES-128/256-GCM 数据面（槽位 0..499，单帧最高 32 并发子任务）。'));
+			_('供 OpenClash / Prism (Mihomo / sing-box) 卸载 ChaCha20-Poly1305 与 AES-128/256-GCM 数据面（槽位 0..499，单帧最高 32 并发子任务）。'));
 		o.rmempty = false;
 		o.default = '1';
 

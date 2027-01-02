@@ -1,4 +1,5 @@
 #!/bin/sh
+ulimit -Sv 131072 2>/dev/null || true
 
 #The custom overwrite script never edits the config itself, its helper calls are recorded here
 #and executed by YAML.overwrite_run_custom() once it finished; the argument counts must stay in

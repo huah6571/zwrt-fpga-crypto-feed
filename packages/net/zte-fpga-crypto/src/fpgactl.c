@@ -302,6 +302,10 @@ int main(int argc, char **argv)
 		unsigned int nf = (i + 4 < argc) ? (unsigned int)strtoul(argv[i + 4], NULL, 0) : 256U;
 		return run_arena_bench(alg, plen, bjobs, nf);
 	}
+	if (strcmp(argv[i], "suspend") == 0)
+		return run_arena_suspend_resume(0);
+	if (strcmp(argv[i], "resume") == 0)
+		return run_arena_suspend_resume(1);
 	if (strcmp(argv[i], "modeb-bench") == 0 && i + 1 < argc) {
 		const char *alg = argv[i + 1];
 		unsigned int plen = (i + 2 < argc) ? (unsigned int)strtoul(argv[i + 2], NULL, 0) : 1440U;

@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-openclash-fpga
 PKG_VERSION:=0.48.002
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_MAINTAINER:=vernesong <https://github.com/vernesong/OpenClash>
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
@@ -59,6 +59,10 @@ endef
 
 define Package/$(PKG_NAME)/postinst
 #!/bin/sh
+	ROOT="$${IPKG_INSTROOT}"
+	if [ -f "$${ROOT}/usr/bin/ruby" ] && ! grep -q 'ulimit -Sv 131072' "$${ROOT}/usr/bin/ruby" 2>/dev/null; then
+		sed -i '1a ulimit -Sv 131072 2>/dev/null || true' "$${ROOT}/usr/bin/ruby" 2>/dev/null || true
+	fi
 	exit 0
 endef
 

@@ -108,6 +108,7 @@ apply_fpga_runtime() {
 
 	mkdir -p "$RUN_DIR"
 	if [ "$enabled" -ne 1 ]; then
+		[ -x "$FPGACTL" ] && "$FPGACTL" suspend >/dev/null 2>&1 || true
 		[ -x "$MODEA_SCRIPT" ] && "$MODEA_SCRIPT" down >/dev/null 2>&1 || true
 		[ -d "/sys/class/net/$iface" ] && ip link set dev "$iface" down >/dev/null 2>&1 || true
 		if [ -w "$FPGA_SYSFS/fpga_mode" ]; then
@@ -125,6 +126,7 @@ apply_fpga_runtime() {
 		cur_mode="$(cat "$FPGA_SYSFS/fpga_mode" 2>/dev/null || echo "")"
 		cur_st="$(cat "$FPGA_SYSFS/fpga_state" 2>/dev/null || echo "")"
 		if [ "$force_reload" = "1" ] || [ "$cur_mode" != "crypto" ] || [ "$cur_st" != "ready" ]; then
+			[ -x "$FPGACTL" ] && "$FPGACTL" suspend >/dev/null 2>&1 || true
 			[ -d "/sys/class/net/$iface" ] && ip link set dev "$iface" down >/dev/null 2>&1 || true
 			[ "$cur_mode" = "crypto" ] && printf 'standby\n' > "$FPGA_SYSFS/fpga_mode" 2>/dev/null || true
 			if ! printf 'crypto\n' > "$FPGA_SYSFS/fpga_mode" 2>/dev/null; then
@@ -166,6 +168,7 @@ apply_fpga_runtime() {
 	if [ "$boot_kat" -eq 1 ]; then
 		"$FPGACTL" --iface "$iface" --dst-mac "$fpga_mac" kat-json > "$RUN_DIR/last_kat.json" 2>/dev/null || true
 	fi
+	[ -x "$FPGACTL" ] && "$FPGACTL" resume >/dev/null 2>&1 || true
 
 	if [ -x "$MODEA_SCRIPT" ]; then
 		if [ "$mode_a" -eq 1 ]; then
@@ -194,6 +197,7 @@ start_service() {
 stop_service() {
 	local iface
 	fpga_hw_present || return 0
+	[ -x "$FPGACTL" ] && "$FPGACTL" suspend >/dev/null 2>&1 || true
 	[ -x "$MODEA_SCRIPT" ] && "$MODEA_SCRIPT" down >/dev/null 2>&1 || true
 	iface="$(uci -q get zte_fpga.main.iface 2>/dev/null || echo fpga0)"
 	[ -d "/sys/class/net/$iface" ] && ip link set dev "$iface" down >/dev/null 2>&1 || true

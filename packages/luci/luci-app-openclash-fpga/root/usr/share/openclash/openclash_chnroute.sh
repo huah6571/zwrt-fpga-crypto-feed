@@ -18,12 +18,12 @@ set_lock
 inc_job_counter
 
 FW4=$(command -v fw4)
-china_ip_route=$(uci_get_config "china_ip_route")
-china_ip6_route=$(uci_get_config "china_ip6_route")
+china_ip_route=$(uci_get_config "china_ip_route" || echo 0)
+china_ip6_route=$(uci_get_config "china_ip6_route" || echo 0)
 CHNR_CUSTOM_URL=$(uci_get_config "chnr_custom_url")
 CHNR6_CUSTOM_URL=$(uci_get_config "chnr6_custom_url")
 CNDOMAIN_CUSTOM_URL=$(uci_get_config "cndomain_custom_url")
-disable_udp_quic=$(uci_get_config "disable_udp_quic")
+disable_udp_quic=$(uci_get_config "disable_udp_quic" || echo 0)
 small_flash_memory=$(uci_get_config "small_flash_memory")
 en_mode=$(uci_get_config "en_mode")
 restart=0

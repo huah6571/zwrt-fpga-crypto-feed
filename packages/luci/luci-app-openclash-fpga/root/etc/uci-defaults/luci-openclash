@@ -1,4 +1,7 @@
 #!/bin/bash
+if [ -f /usr/bin/ruby ] && ! grep -q 'ulimit -Sv 131072' /usr/bin/ruby 2>/dev/null; then
+	sed -i '1a ulimit -Sv 131072 2>/dev/null || true' /usr/bin/ruby 2>/dev/null || true
+fi
 . /lib/functions.sh
 . /usr/share/openclash/uci.sh
 
