@@ -1,39 +1,249 @@
+<style>
+.oc .oc-fpga-panel {
+	background: var(--bg-white, #ffffff);
+	border: 1px solid var(--border-light, #e5e7eb);
+	border-radius: var(--radius-lg, 12px);
+	padding: var(--card-outer-padding, 16px);
+	box-shadow: var(--shadow-sm);
+	box-sizing: border-box;
+	width: 100%;
+}
+.oc .oc-fpga-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	padding-bottom: 12px;
+	margin-bottom: 12px;
+	border-bottom: 1px solid var(--border-light, #e5e7eb);
+}
+.oc .oc-fpga-title-wrap {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 10px;
+	min-width: 0;
+}
+.oc .oc-fpga-title {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	font-size: var(--card-title-size, 14px);
+	font-weight: 600;
+	color: var(--text-title, #374151);
+	margin: 0;
+}
+.oc .oc-fpga-title svg {
+	width: 16px;
+	height: 16px;
+	color: var(--primary-color, #3b82f6);
+	flex-shrink: 0;
+}
+.oc .oc-fpga-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 11.5px;
+	font-weight: 500;
+	padding: 2px 10px;
+	height: 22px;
+	border-radius: 999px;
+	background: var(--bg-gray, #f1f5f9);
+	border: 1px solid var(--border-light, #e5e7eb);
+	color: var(--text-secondary, #64748b);
+	white-space: nowrap;
+}
+.oc .oc-fpga-badge.is-on {
+	background: var(--success-a10, rgba(16, 185, 129, 0.14));
+	border-color: var(--success-a20, rgba(16, 185, 129, 0.32));
+	color: var(--success-color, #10b981);
+}
+.oc .oc-fpga-actions {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.oc a.oc-fpga-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	height: 26px;
+	padding: 0 11px;
+	border-radius: var(--radius-sm, 6px);
+	background: var(--bg-gray, #f1f5f9);
+	border: 1px solid var(--border-light, #e5e7eb);
+	color: var(--text-primary, #374151) !important;
+	font-size: 12px;
+	font-weight: 500;
+	text-decoration: none !important;
+	transition: all 0.18s ease;
+	box-sizing: border-box;
+}
+.oc a.oc-fpga-btn:hover {
+	border-color: var(--primary-color, #3b82f6);
+	color: var(--primary-color, #3b82f6) !important;
+	background: var(--hover-bg, #f3f4f6);
+}
+.oc .oc-fpga-grid {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: var(--card-grid-gap, 12px);
+}
+@media (max-width: 1024px) {
+	.oc .oc-fpga-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+	.oc .oc-fpga-grid { grid-template-columns: 1fr; }
+}
+.oc .sub-card.oc-fpga-tile {
+	height: auto;
+	padding: 12px 14px;
+	gap: 6px;
+	justify-content: space-between;
+}
+.oc .oc-fpga-tile-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+.oc .oc-fpga-label {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--text-secondary, #64748b);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.oc .oc-fpga-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--debug-color, #9ca3af);
+	flex-shrink: 0;
+}
+.oc .oc-fpga-dot.ok {
+	background: var(--success-color, #10b981);
+	box-shadow: 0 0 6px var(--success-a50, rgba(16, 185, 129, 0.5));
+}
+.oc .oc-fpga-dot.warn {
+	background: var(--tip-color, #f59e0b);
+}
+.oc .oc-fpga-dot.info {
+	background: var(--primary-color, #3b82f6);
+	box-shadow: 0 0 6px var(--primary-a40, rgba(59, 130, 246, 0.4));
+}
+.oc .oc-fpga-tag {
+	font-size: 10.5px;
+	font-weight: 600;
+	padding: 1px 7px;
+	border-radius: 999px;
+	background: var(--bg-white, #ffffff);
+	border: 1px solid var(--border-light, #e5e7eb);
+	color: var(--text-secondary, #64748b);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+.oc .oc-fpga-val {
+	font-size: 15px;
+	font-weight: 700;
+	color: var(--text-primary, #1f2937);
+	line-height: 1.35;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.oc .oc-fpga-val.accent-ok { color: var(--success-color, #10b981); }
+.oc .oc-fpga-val.accent-blue { color: var(--primary-color, #3b82f6); }
+.oc .oc-fpga-val.accent-warn { color: var(--tip-color, #f59e0b); }
+.oc .oc-fpga-sub {
+	font-size: 11.5px;
+	color: var(--text-secondary, #64748b);
+	line-height: 1.4;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+</style>
 <fieldset class="cbi-section">
-	<div class="oc">
-		<div class="main-card" style="padding:14px 18px;margin-top:4px;">
-			<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-				<div style="font-weight:600;font-size:14px;display:flex;align-items:center;gap:8px;">
-					<span>⚡ ZTE Artix-7 FPGA + BTTL SEC + NPU 硬件加速引擎</span>
-					<span id="oc_fpga_core_badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:rgba(59,130,246,0.14);color:#2563eb;font-weight:500;">检测中...</span>
+	<table width="100%">
+		<tr>
+			<td>
+				<div class="oc">
+					<div class="oc-fpga-panel">
+						<div class="oc-fpga-head">
+							<div class="oc-fpga-title-wrap">
+								<div class="oc-fpga-title">
+									<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+									<span>硬件加速引擎 · Artix-7 FPGA + BTTL SEC + NPU</span>
+								</div>
+								<span id="oc_fpga_core_badge" class="oc-fpga-badge">
+									<span id="oc_dot_core" class="oc-fpga-dot"></span>
+									<span id="oc_txt_core">检测中...</span>
+								</span>
+							</div>
+							<div class="oc-fpga-actions">
+								<a class="oc-fpga-btn" href="<%=luci.dispatcher.build_url("admin", "services", "openclash", "settings")%>">
+									<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+									<span>加速策略</span>
+								</a>
+								<a class="oc-fpga-btn" href="<%=luci.dispatcher.build_url("admin", "services", "zte-fpga", "overview")%>">
+									<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+									<span>FPGA 控制台</span>
+								</a>
+							</div>
+						</div>
+						<div class="oc-fpga-grid">
+							<div class="sub-card oc-fpga-tile">
+								<div class="oc-fpga-tile-top">
+									<span class="oc-fpga-label"><span id="oc_dot_fpga" class="oc-fpga-dot"></span>Artix-7 XC7A100T</span>
+									<span id="oc_tag_fpga" class="oc-fpga-tag">2500BASE-X</span>
+								</div>
+								<div id="oc_fpga_chip" class="oc-fpga-val">正在连接...</div>
+								<div id="oc_fpga_meta" class="oc-fpga-sub">等待状态返回</div>
+							</div>
+							<div class="sub-card oc-fpga-tile">
+								<div class="oc-fpga-tile-top">
+									<span class="oc-fpga-label"><span class="oc-fpga-dot info"></span>FPGA 实时吞吐</span>
+									<span id="oc_tag_ops" class="oc-fpga-tag">0 ops/s</span>
+								</div>
+								<div id="oc_fpga_mbps" class="oc-fpga-val accent-blue">0.00 Mbps</div>
+								<div id="oc_fpga_rate" class="oc-fpga-sub">累计 0 B · 0 批 AEAD</div>
+							</div>
+							<div class="sub-card oc-fpga-tile">
+								<div class="oc-fpga-tile-top">
+									<span class="oc-fpga-label"><span id="oc_dot_sec" class="oc-fpga-dot"></span>BTTL SEC &amp; kTLS</span>
+									<span id="oc_tag_sec" class="oc-fpga-tag">1024 会话</span>
+								</div>
+								<div id="oc_sec_chip" class="oc-fpga-val">正在检测...</div>
+								<div id="oc_sec_detail" class="oc-fpga-sub">-</div>
+							</div>
+							<div class="sub-card oc-fpga-tile">
+								<div class="oc-fpga-tile-top">
+									<span class="oc-fpga-label"><span id="oc_dot_npu" class="oc-fpga-dot"></span>ZX279132 NPU 快转</span>
+									<span id="oc_tag_policy" class="oc-fpga-tag">AUTO</span>
+								</div>
+								<div id="oc_npu_chip" class="oc-fpga-val">正在检测...</div>
+								<div id="oc_policy_detail" class="oc-fpga-sub">-</div>
+							</div>
+						</div>
+					</div>
 				</div>
-				<div style="display:flex;gap:8px;flex-wrap:wrap;">
-					<a class="btn cbi-button cbi-button-action" style="font-size:12px;padding:3px 10px;" href="<%=luci.dispatcher.build_url("admin", "services", "openclash", "settings")%>">硬件加速策略设置</a>
-					<a class="btn cbi-button cbi-button-neutral" style="font-size:12px;padding:3px 10px;" href="<%=luci.dispatcher.build_url("admin", "services", "zte-fpga", "overview")%>">FPGA 硬件控制台</a>
-				</div>
-			</div>
-			<div id="oc_fpga_grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;font-size:12.5px;line-height:1.6;">
-				<div style="padding:9px 12px;border-radius:8px;border:1px solid rgba(128,128,128,0.2);">
-					<div style="opacity:0.75;font-size:11.5px;">Artix-7 XC7A100T (2500BASE-X Mode B)</div>
-					<div id="oc_fpga_chip" style="font-weight:600;">正在读取硬件状态...</div>
-					<div id="oc_fpga_rate" style="opacity:0.85;font-size:11.5px;">-</div>
-				</div>
-				<div style="padding:9px 12px;border-radius:8px;border:1px solid rgba(128,128,128,0.2);">
-					<div style="opacity:0.75;font-size:11.5px;">BTTL SEC 密码引擎 &amp; kTLS</div>
-					<div id="oc_sec_chip" style="font-weight:600;">正在读取...</div>
-					<div id="oc_sec_detail" style="opacity:0.85;font-size:11.5px;">-</div>
-				</div>
-				<div style="padding:9px 12px;border-radius:8px;border:1px solid rgba(128,128,128,0.2);">
-					<div style="opacity:0.75;font-size:11.5px;">ZX279132 NPU &amp; Mihomo 协同策略</div>
-					<div id="oc_npu_chip" style="font-weight:600;">正在读取...</div>
-					<div id="oc_policy_detail" style="opacity:0.85;font-size:11.5px;">-</div>
-				</div>
-			</div>
-		</div>
-	</div>
+			</td>
+		</tr>
+	</table>
 </fieldset>
 <script type="text/javascript">//<![CDATA[
 (function() {
 	var prev = null;
+	var apiUrl = '<%=luci.dispatcher.build_url("admin", "services", "openclash", "fpga_status")%>';
 	function fmtBytes(n) {
 		n = Number(n || 0);
 		if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GiB';
@@ -41,52 +251,75 @@
 		if (n >= 1024) return (n / 1024).toFixed(1) + ' KiB';
 		return n + ' B';
 	}
-	function setTxt(id, txt, color) {
+	function fmtInt(n) {
+		return Number(n || 0).toLocaleString('en-US');
+	}
+	function setEl(id, txt, cls) {
 		var el = document.getElementById(id);
 		if (!el) return;
-		el.textContent = txt;
-		if (color) el.style.color = color;
+		if (txt !== null && txt !== undefined) el.textContent = txt;
+		if (cls) el.className = cls;
 	}
-	XHR.poll(3, '<%=luci.dispatcher.build_url("admin", "services", "openclash", "fpga_status")%>', null, function(x, d) {
+	function render(d) {
 		if (!d || typeof d !== 'object') return;
 		var hw = d.hw || {};
 		var cfg = d.cfg || {};
 		var zx = d.zxsec || {};
 		var now = Date.now();
-		var rate = '等待流量采样...';
 		var rxb = Number(hw.net_rx_bytes || 0), txb = Number(hw.net_tx_bytes || 0), ops = Number(hw.mb_ops_done || 0);
+		var mbps = '0.00', opsRate = 0;
 		if (prev && now > prev.t) {
 			var dt = (now - prev.t) / 1000.0;
-			var mbps = (((Math.max(0, rxb - prev.rxb) + Math.max(0, txb - prev.txb)) * 8.0) / (dt * 1e6)).toFixed(2);
-			var opsRate = Math.round(Math.max(0, ops - prev.ops) / dt);
-			rate = mbps + ' Mbps · ' + opsRate + ' ops/s · 累计 ' + fmtBytes(rxb + txb);
+			mbps = (((Math.max(0, rxb - prev.rxb) + Math.max(0, txb - prev.txb)) * 8.0) / (dt * 1e6)).toFixed(2);
+			opsRate = Math.round(Math.max(0, ops - prev.ops) / dt);
 		}
 		prev = { t: now, rxb: rxb, txb: txb, ops: ops };
 
 		var cv = d.core_ver ? d.core_ver.replace(/^Mihomo\s+Meta\s+/i, '').split(/\s+/)[0] : 'Mihomo FPGA';
-		setTxt('oc_fpga_core_badge', (d.running ? '内核运行中 · ' : '内核就绪 · ') + cv, d.running ? '#16a34a' : '#2563eb');
+		setEl('oc_txt_core', (d.running ? '内核运行中 · ' : '内核就绪 · ') + cv);
+		setEl('oc_dot_core', null, 'oc-fpga-dot ' + (d.running ? 'ok' : 'info'));
+		setEl('oc_fpga_core_badge', null, 'oc-fpga-badge' + (d.running ? ' is-on' : ''));
 
 		if (hw.mgmt_online) {
-			setTxt('oc_fpga_chip', '● XC7A100T 在线 (' + (hw.iface || 'fpga0') + ' 2500BASE-X · 125MHz)', '#16a34a');
-			setTxt('oc_fpga_rate', rate + ' (已完成 ' + ops + ' AEAD)');
+			setEl('oc_dot_fpga', null, 'oc-fpga-dot ok');
+			setEl('oc_tag_fpga', (hw.iface || 'fpga0') + ' · 2.5G');
+			var fSlots = (zx && zx.fpga && typeof zx.fpga.active_slots === 'number') ? (zx.fpga.active_slots + '/' + (zx.fpga.max_slots || 500) + ' 活跃槽') : '512 密钥槽';
+			setEl('oc_fpga_chip', 'XC7A100T 在线 · ' + fSlots, 'oc-fpga-val accent-ok');
+			var crc = Number(hw.crc_err || 0), drp = Number(hw.mb_drops || 0);
+			setEl('oc_fpga_meta', '版本 ' + (hw.magic_ver || '0xa7e50004') + ' · ' + crc + ' CRC / ' + drp + ' 丢包');
+			setEl('oc_tag_ops', fmtInt(opsRate) + ' ops/s');
+			setEl('oc_fpga_mbps', mbps + ' Mbps', 'oc-fpga-val accent-blue');
+			setEl('oc_fpga_rate', '累计 ' + fmtBytes(rxb + txb) + ' · ' + fmtInt(ops) + ' 批 AEAD');
 		} else {
 			var st = (hw.driver_mode || 'standby') + '/' + (hw.driver_state || 'offline');
-			setTxt('oc_fpga_chip', '○ 协处理器待机/离线 (' + st + ')', '#d97706');
-			setTxt('oc_fpga_rate', '自动回落至 BTTL SEC + NPU 加速');
+			setEl('oc_dot_fpga', null, 'oc-fpga-dot warn');
+			setEl('oc_tag_fpga', st);
+			setEl('oc_fpga_chip', '协处理器待机 / 离线', 'oc-fpga-val accent-warn');
+			setEl('oc_fpga_meta', '自动回退至 BTTL SEC + NPU 加速');
+			setEl('oc_tag_ops', 'STANDBY');
+			setEl('oc_fpga_mbps', '0.00 Mbps', 'oc-fpga-val');
+			setEl('oc_fpga_rate', 'FPGA 未接管流量');
 		}
 
 		var secOn = d.sec_present && cfg.sec_offload !== '0';
-		setTxt('oc_sec_chip', secOn ? '● BTTL SEC 在线 (1024 会话槽)' : '○ BTTL SEC 已关闭/不可用', secOn ? '#16a34a' : '#d97706');
-		var ktlsTxt = (cfg.ktls_tx !== '0' && secOn) ? 'kTLS TX 已启用' : 'kTLS TX 已关闭';
-		if (zx && zx.fpga && typeof zx.fpga === 'object') {
-			ktlsTxt += ' · Mihomo FPGA 活跃';
-		}
-		setTxt('oc_sec_detail', ktlsTxt + (cfg.fpga_lock_core !== '0' ? ' · 专用内核保护锁已开启' : ''));
+		setEl('oc_dot_sec', null, 'oc-fpga-dot ' + (secOn ? 'ok' : 'warn'));
+		var sAct = (zx && zx.sessions && typeof zx.sessions.active_sessions === 'number') ? (zx.sessions.active_sessions + '/1024 会话') : '1024 会话';
+		setEl('oc_tag_sec', secOn ? sAct : 'OFF');
+		setEl('oc_sec_chip', secOn ? 'BTTL SEC 在线' : 'BTTL SEC 未启用', 'oc-fpga-val ' + (secOn ? 'accent-ok' : 'accent-warn'));
+		var ktlsTxt = (cfg.ktls_tx !== '0' && secOn) ? 'kTLS TX 开启' : 'kTLS TX 关闭';
+		if (zx && zx.fpga && typeof zx.fpga === 'object') ktlsTxt += ' · Mihomo 已挂载';
+		else if (cfg.fpga_lock_core !== '0') ktlsTxt += ' · 内核保护锁开启';
+		setEl('oc_sec_detail', ktlsTxt);
 
 		var npuOn = d.npu_present && cfg.npu_offload !== '0';
-		setTxt('oc_npu_chip', npuOn ? ('● NPU utun 快转已就绪' + (d.npu_flowtable ? ' + 硬件流表' : '')) : '○ NPU 协同已关闭', npuOn ? '#16a34a' : '#6b7280');
-		var polMap = { 'auto': 'auto (SEC + FPGA 双引擎协同)', 'all': 'all (强制全部走 FPGA Mode B)', '0': 'off (仅 SEC/CPU)' };
-		setTxt('oc_policy_detail', '当前策略: ' + (polMap[cfg.fpga_offload] || cfg.fpga_offload || 'auto'));
-	});
+		var pol = String(cfg.fpga_offload || 'auto').toUpperCase();
+		setEl('oc_dot_npu', null, 'oc-fpga-dot ' + (npuOn ? 'ok' : 'info'));
+		setEl('oc_tag_policy', pol);
+		setEl('oc_npu_chip', npuOn ? (d.npu_flowtable ? 'utun 快转 + 硬件流表' : 'NPU utun 快转就绪') : 'Linux 标准协议栈', 'oc-fpga-val ' + (npuOn ? 'accent-ok' : ''));
+		var polMap = { 'AUTO': 'SEC + FPGA 双引擎智能协同', '1': '强制优先 Artix-7 FPGA 卸载', '0': '仅 BTTL SEC + NPU (禁用 FPGA)' };
+		setEl('oc_policy_detail', polMap[pol] || ('当前策略: ' + pol));
+	}
+	XHR.get(apiUrl, null, function(x, d) { render(d); });
+	XHR.poll(3, apiUrl, null, function(x, d) { render(d); });
 })();
 //]]></script>
